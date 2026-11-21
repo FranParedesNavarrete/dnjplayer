@@ -73,8 +73,9 @@ pub async fn attach_mpv_to_window(
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos,
             GWL_EXSTYLE, GWL_STYLE,
-            HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_HIDEWINDOW,
-            WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
+            HWND_BOTTOM, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_HIDEWINDOW,
+            SWP_NOMOVE, SWP_NOSIZE,
+            WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
             WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
         };
 
@@ -96,10 +97,41 @@ pub async fn attach_mpv_to_window(
             _ => return Err("Not running on Windows".into()),
         };
 
+        // The frontend attaches twice on purpose (see attachMpvWindow: newer mpv
+        // needs a second SetParent to settle). The second call must NOT reset
+        // the geometry: by then the player page has already positioned and shown
+        // the surface, and hiding it again at 1x1 leaves the transparent video
+        // hole with nothing behind it — the desktop shows through the app until
+        // some unrelated layout change happens to trigger another sync.
+        let state = app.state::<crate::MpvWindowState>();
+        let already_attached =
+            *state.hwnd.lock().map_err(|e| e.to_string())? == Some(mpv_window_ptr as isize);
+
+        if already_attached {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetParent(mpv_hwnd, tauri_hwnd);
+                let _ = SetWindowPos(
+                    mpv_hwnd,
+                    HWND_BOTTOM,
+                    0, 0, 0, 0,
+                    SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            return Ok(());
+        }
+
         unsafe {
-            // Set mpv as a child window of Tauri's main window
+            // Set mpv as a child window of Tauri's main window.
+            //
+            // NO WS_CLIPSIBLINGS, and that is load-bearing: the video sits BELOW
+            // the WebView2 child window, which covers the whole client area. With
+            // WS_CLIPSIBLINGS Windows removes every pixel a higher sibling
+            // overlaps from this window's visible region — i.e. all of them — so
+            // nothing of the video is composed and the transparent webview shows
+            // the desktop instead (verified: clearing this one bit on a live
+            // window made the picture appear).
             SetWindowLongPtrW(mpv_hwnd, GWL_STYLE,
-                (WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0 as isize
+                (WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN).0 as isize
             );
 
             // Set extended styles: tool window (no taskbar), no-activate, transparent to mouse
@@ -111,19 +143,26 @@ pub async fn attach_mpv_to_window(
             let _ = windows::Win32::UI::WindowsAndMessaging::SetParent(mpv_hwnd, tauri_hwnd);
 
             // Start HIDDEN at 1x1 (like macOS). resize_mpv_window will show and
-            // position it over the video area once the player page mounts.
+            // position it under the video area once the player page mounts.
             // Filling the whole client area + showing here covered the entire app
             // in black while the stream loaded — looked like the app was broken.
+            //
+            // HWND_BOTTOM: the video goes to the bottom of the sibling z-order,
+            // i.e. BELOW the WebView2 child window. The webview is transparent
+            // (`transparent: true` + `html.video-hole`), so the picture shows
+            // through the video area while the DOM paints — and gets the mouse —
+            // above it. This is the Windows counterpart of the macOS
+            // `NSWindowBelow` child window, and it is what lets the player chrome
+            // float over the video (`chromeMode === 'over'`).
             let _ = SetWindowPos(
                 mpv_hwnd,
-                HWND_TOP,
+                HWND_BOTTOM,
                 0, 0, 1, 1,
                 SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_HIDEWINDOW,
             );
         }
 
         // Store the mpv HWND for later resize calls
-        let state = app.state::<crate::MpvWindowState>();
         *state.hwnd.lock().map_err(|e| e.to_string())? = Some(mpv_window_ptr as isize);
 
         Ok(())
@@ -273,7 +312,7 @@ pub async fn resize_mpv_window(
         use tauri::Manager;
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, ShowWindow, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNA,
+            SetWindowPos, ShowWindow, HWND_BOTTOM, SWP_NOACTIVATE, SW_SHOWNA,
         };
 
         let state = app.state::<crate::MpvWindowState>();
@@ -292,14 +331,17 @@ pub async fn resize_mpv_window(
             // Re-show the window in case it was hidden (SW_HIDE) when navigating
             // away. SW_SHOWNA = show without stealing activation/focus.
             let _ = ShowWindow(mpv_hwnd, SW_SHOWNA);
+            // HWND_BOTTOM on every sync, not only at attach: re-showing the
+            // child must never lift the video back above the webview, where it
+            // would cover the controls.
             let _ = SetWindowPos(
                 mpv_hwnd,
-                HWND_TOP,
+                HWND_BOTTOM,
                 (x * scale) as i32,
                 (y * scale) as i32,
                 (width * scale) as i32,
                 (height * scale) as i32,
-                SWP_NOACTIVATE | SWP_NOZORDER,
+                SWP_NOACTIVATE,
             );
         }
 

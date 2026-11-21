@@ -20,11 +20,11 @@
 	import { getCurrentWindow } from '@tauri-apps/api/window';
 	import { log } from '$lib/log';
 
-	const isWindows = navigator.platform?.toLowerCase().includes('win') ?? false;
 	const isMacOS = navigator.platform?.toLowerCase().includes('mac') ?? false;
 
-	// Windows only: the native mpv window sits on top of the webview and swallows
-	// mouse-move events, so the webview can't see the cursor over the video.
+	// 'below' chrome mode only: the native mpv window sits on top of the webview
+	// and swallows mouse-move events, so the webview can't see the cursor over
+	// the video.
 	let cursorPollTimer: ReturnType<typeof setInterval> | null = null;
 	let lastCursor = { x: -1, y: -1 };
 
@@ -134,11 +134,11 @@
 		return () => clearTimeout(timer);
 	});
 
-	// macOS video hole: while a video is showing, no ancestor may paint under the
-	// video area because mpv's window sits BELOW the transparent Tauri window (see
-	// app.css). Windows keeps its opaque body — the mpv window is on top there.
+	// Video hole: while a video is showing, no ancestor may paint under the video
+	// area, because mpv's window sits BELOW the transparent webview (see app.css).
+	// In 'below' chrome mode the body stays opaque — the mpv window is on top.
 	$effect(() => {
-		if (!isMacOS) return;
+		if (!chromeOverVideo) return;
 		document.documentElement.classList.toggle('video-hole', $playerActive);
 	});
 
@@ -208,12 +208,13 @@
 		// Start the inactivity countdown (PlayerOverlay owns the timer).
 		pokeUiActivity();
 
-		// Windows: the native mpv window sits over the video and swallows
-		// mouse-move events, so the webview's onmousemove doesn't fire over the
-		// video and the controls bar could never reappear. Poll the global cursor
-		// and treat any movement as activity. Not needed on macOS: the webview is
-		// above the video and receives the mouse directly.
-		if (isWindows) {
+		// 'below' chrome mode on Windows: the native mpv window sits over the
+		// video and swallows mouse-move events, so the webview's onmousemove
+		// doesn't fire over the video and the controls bar could never reappear.
+		// Poll the global cursor and treat any movement as activity. Not needed
+		// in 'over' mode: the webview is above the video and receives the mouse
+		// directly. (`get_cursor_pos` only exists on Windows.)
+		if (!chromeOverVideo && navigator.platform?.toLowerCase().includes('win')) {
 			cursorPollTimer = setInterval(async () => {
 				if (!$playerActive) return;
 				try {
@@ -238,7 +239,7 @@
 		}
 		window.removeEventListener('resize', handleWindowResize);
 		document.removeEventListener('scroll', handleScroll, true);
-		if (isMacOS) document.documentElement.classList.remove('video-hole');
+		if (chromeOverVideo) document.documentElement.classList.remove('video-hole');
 		// Exit immersive fullscreen and hide the video surface when leaving the page
 		exitFullscreen();
 		hideMpvOverlay();
@@ -280,14 +281,14 @@
 		{/if}
 	</div>
 
-	<!-- Windows/Linux: the chrome is a bar BELOW the video that pushes it up, and
-	     auto-hiding collapses it (the ResizeObserver then re-syncs the surface). -->
+	<!-- 'below' mode (Linux): the chrome is a bar BELOW the video that pushes it
+	     up, and auto-hiding collapses it (the ResizeObserver then re-syncs the
+	     surface). -->
 	{#if !chromeOverVideo && $playerActive}
 		<div
 			class="controls-wrapper"
 			class:hidden={!$controlsVisible}
 			class:fullscreen={$playerFullscreen}
-			class:win={isWindows}
 			ontransitionend={handleControlsTransitionEnd}
 		>
 			<PlayerOverlay />
@@ -333,16 +334,6 @@
 		max-height: 0;
 		opacity: 0;
 		pointer-events: none;
-	}
-
-	/* Windows only. In fullscreen the sidebar is hidden, so when the controls also
-	   collapse the native mpv window would cover the ENTIRE webview; Windows then
-	   treats the webview as occluded and throttles its timers, so the cursor poll
-	   stops and the controls can never reappear. Keep a tiny sliver of the webview
-	   uncovered so it stays "visible" and active. On macOS the webview is above
-	   the video and is never occluded. */
-	.controls-wrapper.hidden.fullscreen.win {
-		max-height: 4px;
 	}
 
 	.video-area.has-video {
