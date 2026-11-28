@@ -1,11 +1,17 @@
 mod commands;
 mod mega;
+mod room;
 mod util;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
+use tauri::Manager;
 use tauri_plugin_sql::{Migration, MigrationKind};
+
+/// How long a quit may wait for an open room to say goodbye (`Bye` to the
+/// guests, or to the host) before the process goes anyway.
+const ROOM_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(700);
 
 /// How long a quit may wait on MEGAcmd. `mega-exec` answers on loopback in well
 /// under a second; anything past this means the server is wedged, and a wedged
@@ -35,9 +41,16 @@ static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
 /// the process is about to exit, and the OS reclaims mpv's memory, GPU context
 /// and audio device regardless. So mpv is left to die with the process, and the
 /// only teardown we run is the one with an externally visible effect.
-fn shutdown_once() {
+fn shutdown_once(app: &tauri::AppHandle) {
     if SHUTDOWN_DONE.swap(true, Ordering::SeqCst) {
         return;
+    }
+
+    // First, an open room: guests get `Bye{shutdown}` instead of waiting 10 s
+    // for a silence timeout. Bounded, and it runs before the WebDAV stop so a
+    // slow MEGAcmd cannot eat its budget.
+    if let Some(rooms) = app.try_state::<room::RoomManager>() {
+        rooms.shutdown_bounded(ROOM_SHUTDOWN_TIMEOUT);
     }
 
     // Bounded: the actual `mega-exec` call runs on a throwaway thread so a
@@ -119,6 +132,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(commands::fullscreen::ImmersiveState::default())
+        .manage(room::RoomManager::default())
         .manage(MpvWindowState {
             hwnd: Mutex::new(None),
             mac_mpv_window: Mutex::new(None),
@@ -174,6 +188,19 @@ pub fn run() {
             commands::fullscreen::set_immersive_fullscreen,
             commands::player::get_cursor_pos,
             commands::player::dev_smoke_play_path,
+            commands::room::room_create,
+            commands::room::room_join,
+            commands::room::room_invite,
+            commands::room::room_decide_join,
+            commands::room::room_kick,
+            commands::room::room_set_policy,
+            commands::room::room_leave,
+            commands::room::room_publish_state,
+            commands::room::room_load_item,
+            commands::room::room_schedule_play,
+            commands::room::room_report,
+            commands::room::room_request,
+            commands::room::room_clock_now,
         ])
         .setup(|app| {
             // Must happen before the user can touch the title bar. Setup runs on
@@ -199,8 +226,8 @@ pub fn run() {
         // `ExitRequested` fires on Cmd+Q / last window closed; `Exit` is the
         // last event before the process goes. Both are handled because the exact
         // path differs per platform, and `shutdown_once` latches.
-        .run(|_app_handle, event| match event {
-            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => shutdown_once(),
+        .run(|app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => shutdown_once(app_handle),
             _ => {}
         });
 }
