@@ -67,6 +67,7 @@ import {
 } from '$lib/services/db-service';
 import { NavigationTracker, relativeTarget } from '$lib/utils/navigation';
 import { resolvePlayableUrl, prefetchAround, invalidate } from '$lib/services/prefetch-service';
+import { recordQueueState, markQueueFinished } from '$lib/services/queue-history-service';
 import {
 	shouldStorePosition,
 	isEffectivelyWatched,
@@ -560,6 +561,7 @@ async function doInitPlayer(): Promise<void> {
 						if (idx < items.length - 1) {
 							triggerAutoAdvance();
 						} else {
+							void markQueueFinished();
 							exitFullscreen();
 						}
 					}
@@ -816,7 +818,7 @@ export async function loadVideo(url: string, title?: string): Promise<void> {
 		throw e;
 	}
 	log.info('[player] loadfile command succeeded');
-	loadAccepted = true;
+	onLoadAccepted();
 
 	// Start paused so the user decides when to play.
 	await setProperty('pause', 'yes');
@@ -1620,7 +1622,7 @@ async function advanceToPreopened(index: number, item: PlaylistItem): Promise<bo
 
 		await prepareForNextFile(armed.url);
 		await command('playlist-next', ['force']);
-		loadAccepted = true;
+		onLoadAccepted();
 		// Drop the entry we just left, so mpv's playlist is back to a single entry
 		// and the next pre-open starts from a known shape. Without this it grows by
 		// one per episode and `playlist-count >= 2` above stops meaning anything.
@@ -1646,6 +1648,16 @@ async function advanceToPreopened(index: number, item: PlaylistItem): Promise<bo
 let autoAdvancing = false;
 /** Set by the two load paths the moment mpv accepts a file; read by playAt() to tell a failed load from a failed follow-up. */
 let loadAccepted = false;
+
+/**
+ * mpv accepted a load (loadfile / playlist-next). The single point every entry
+ * path crosses -- the browsers call loadVideo() directly, queue navigation goes
+ * through playAt() -- so it is where a queue of 2+ items gets persisted.
+ */
+function onLoadAccepted(): void {
+	loadAccepted = true;
+	void recordQueueState();
+}
 
 const navigation = new NavigationTracker();
 /** Tail of the load queue: loads run strictly one after another (see playAt). */

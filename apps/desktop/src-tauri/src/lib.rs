@@ -109,6 +109,12 @@ pub fn run() {
             sql: include_str!("db/migrations/006_resume.sql"),
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 7,
+            description: "create saved queues tables",
+            sql: include_str!("db/migrations/007_queue_history.sql"),
+            kind: MigrationKind::Up,
+        },
     ];
 
     tauri::Builder::default()
