@@ -209,6 +209,30 @@ export async function toggleFavorite(key: string, filename: string, entryType: '
 	}
 }
 
+/**
+ * Idempotent counterpart of {@link toggleFavorite}: leaves the row present (`on`) or
+ * absent, whatever it was. Safe to repeat or race — no SELECT-then-INSERT window, so
+ * no primary-key error and no double flip.
+ *
+ * @param key Stored row key (see {@link toDbKey}), not a bare path.
+ */
+export async function setFavorite(
+	key: string,
+	on: boolean,
+	filename: string,
+	entryType: 'file' | 'folder'
+): Promise<void> {
+	const database = await getDb();
+	if (on) {
+		await database.execute(
+			'INSERT OR IGNORE INTO favorites (mega_path, filename, entry_type) VALUES ($1, $2, $3)',
+			[key, filename, entryType]
+		);
+	} else {
+		await database.execute('DELETE FROM favorites WHERE mega_path = $1', [key]);
+	}
+}
+
 /** @param key Stored row key (see {@link toDbKey}), not a bare path. */
 export async function removeFavorite(key: string): Promise<void> {
 	const database = await getDb();
