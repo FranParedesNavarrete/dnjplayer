@@ -216,6 +216,9 @@ fn do_attach_mpv_macos(app: tauri::AppHandle, mpv_window_ptr: i64) -> Result<(),
     // It sits below the webview so it never gets the mouse anyway; be explicit so
     // AppKit never routes a click to it should the ordering ever flip.
     mpv_ns_window.setIgnoresMouseEvents(true);
+    // Keep it out of the Window menu and the Dock menu's window list, where it
+    // showed up as a separate "<file> - mpv" entry.
+    mpv_ns_window.setExcludedFromWindowsMenu(true);
     let state = app.state::<crate::MpvWindowState>();
     let mut slot = state.mac_mpv_window.lock().map_err(|e| e.to_string())?;
     let already_attached = *slot == Some(mpv_window_ptr as isize);
@@ -267,6 +270,10 @@ fn do_attach_mpv_macos(app: tauri::AppHandle, mpv_window_ptr: i64) -> Result<(),
         let _ = Retained::into_raw(mpv_ns_window);
         *slot = Some(mpv_window_ptr as isize);
     }
+    drop(slot);
+
+    // mpv has just brought its window up and, with it, its own Dock icon.
+    ensure_app_icon(&app);
 
     Ok(())
 }
@@ -447,32 +454,152 @@ pub fn shader_dir(app: tauri::AppHandle) -> Result<String, String> {
 /// macOS: put our own icon back in the Dock.
 ///
 /// libmpv's Cocoa backend calls `NSApplication.setApplicationIconImage` with mpv's
-/// own logo when it brings up its window. That property is per-PROCESS, not per
-/// window, so the Dock tile for dnjplayer turns into mpv's. Passing `None` clears
-/// the override and AppKit falls back to the icon in the bundle's Info.plist.
+/// own logo when it brings up (or rebuilds) its window. That property is per-PROCESS,
+/// so the Dock tile of dnjplayer turns into mpv's. Passing `None` is NOT a fix: it
+/// falls back to the bundle icon, and under `tauri dev` there is no bundle, so the
+/// Dock shows the generic executable ("exec") icon. So we always set an explicit
+/// image built from `icons/icon.png` embedded in the binary. Packaged builds use
+/// `None` (bundle .icns) instead. See `ensure_app_icon` for the self-healing watcher.
 ///
-/// Called after the surface is attached and after every full-screen toggle, because
-/// mpv re-applies it whenever it rebuilds its window rather than only once.
+/// The frontend still calls this after attach / fullscreen; Rust also does it by
+/// itself, so the calls are belt and braces.
 #[tauri::command]
 pub fn restore_app_icon(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         // AppKit, so main thread. Fire-and-forget: the Dock tile is cosmetic and
         // never worth blocking a caller or failing a playback path over.
-        app.run_on_main_thread(|| {
-            use objc2_app_kit::NSApplication;
-            use objc2_foundation::MainThreadMarker;
-
-            if let Some(mtm) = MainThreadMarker::new() {
-                let ns_app = NSApplication::sharedApplication(mtm);
-                unsafe { ns_app.setApplicationIconImage(None) };
-            }
-        })
-        .map_err(|e| format!("Failed to dispatch to main thread: {}", e))?;
+        ensure_app_icon(&app);
     }
     #[cfg(not(target_os = "macos"))]
     let _ = app;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+const APP_ICON_PNG: &[u8] = include_bytes!("../../icons/icon.png");
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Main thread only (NSImage is not Send). `ours` is the image we set, kept
+    /// alive; `applied` is what `applicationIconImage()` returned right after the
+    /// set. AppKit stores a COPY, so identity must be compared against `applied`,
+    /// never against `ours`.
+    static APP_ICON: std::cell::RefCell<AppIconState> =
+        const { std::cell::RefCell::new(AppIconState { ours: None, applied: None }) };
+}
+
+#[cfg(target_os = "macos")]
+struct AppIconState {
+    ours: Option<objc2::rc::Retained<objc2_app_kit::NSImage>>,
+    applied: Option<objc2::rc::Retained<objc2_app_kit::NSImage>>,
+}
+
+/// Running from a .app bundle (packaged) as opposed to a bare binary (`tauri dev`).
+#[cfg(target_os = "macos")]
+fn is_bundled() -> bool {
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
+        .unwrap_or(false)
+}
+
+/// Make sure the Dock shows our icon. Main thread. Returns true if it had to change
+/// it (i.e. mpv had replaced it).
+///
+/// Packaged: reset to the bundle icon (`None`), which keeps the system styling and
+/// the full .icns resolution. Dev: there is no bundle, `None` would give the generic
+/// exec icon, so set the embedded PNG instead.
+#[cfg(target_os = "macos")]
+fn apply_app_icon() -> bool {
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSData};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let ns_app = NSApplication::sharedApplication(mtm);
+    APP_ICON.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let first = st.applied.is_none();
+        let current = ns_app.applicationIconImage();
+        if let (Some(cur), Some(applied)) = (current.as_ref(), st.applied.as_ref()) {
+            if Retained::as_ptr(cur) == Retained::as_ptr(applied) {
+                return false;
+            }
+        }
+        if is_bundled() {
+            unsafe { ns_app.setApplicationIconImage(None) };
+        } else {
+            if st.ours.is_none() {
+                let data = NSData::with_bytes(APP_ICON_PNG);
+                st.ours = NSImage::initWithData(mtm.alloc::<NSImage>(), &data);
+                if st.ours.is_none() {
+                    log::warn!("[player] could not decode the embedded app icon");
+                    return false;
+                }
+            }
+            unsafe { ns_app.setApplicationIconImage(st.ours.as_deref()) };
+        }
+        st.applied = ns_app.applicationIconImage();
+        // The very first call only establishes the baseline: nothing was "stolen".
+        !first
+    })
+}
+
+/// Restore our Dock icon now and keep watching it for a few seconds.
+///
+/// mpv re-applies its logo whenever it rebuilds its window, at moments we cannot
+/// observe (no notification exists for `applicationIconImage`), and sometimes after
+/// a one-shot restore. Each call re-arms a ~5 s window during which a thread asks
+/// the main thread every 400 ms to compare and re-set if needed; then the thread
+/// exits, so an idle app does not wake the main run loop. Re-arming while a window
+/// is active extends it and does not spawn a second thread.
+#[cfg(target_os = "macos")]
+pub(crate) fn ensure_app_icon(app: &tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    const WATCH_MS: u64 = 5_000;
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = *EPOCH.get_or_init(Instant::now);
+    let now_ms = move || epoch.elapsed().as_millis() as u64;
+
+    DEADLINE_MS.store(now_ms() + WATCH_MS, Ordering::SeqCst);
+    let _ = app.run_on_main_thread(|| {
+        apply_app_icon();
+    });
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(400));
+        if now_ms() >= DEADLINE_MS.load(Ordering::SeqCst) {
+            RUNNING.store(false, Ordering::SeqCst);
+            // Re-armed between the check and the store: take the slot back.
+            if now_ms() < DEADLINE_MS.load(Ordering::SeqCst)
+                && !RUNNING.swap(true, Ordering::SeqCst)
+            {
+                continue;
+            }
+            break;
+        }
+        if app
+            .run_on_main_thread(|| {
+                if apply_app_icon() {
+                    log::info!("[player] Dock icon was replaced; restored ours");
+                }
+            })
+            .is_err()
+        {
+            RUNNING.store(false, Ordering::SeqCst);
+            break; // event loop gone: app is exiting
+        }
+    });
 }
 
 /// macOS: take native full screen off the table.

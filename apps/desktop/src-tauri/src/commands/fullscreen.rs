@@ -92,6 +92,9 @@ pub async fn set_immersive_fullscreen(app: tauri::AppHandle, on: bool) -> Result
                 return; // cancelled: the caller already reported a failure
             }
             let result = apply_immersive(&handle, on);
+            // mpv rebuilds its window around a fullscreen change and re-applies its
+            // logo; re-arm the icon watch whether or not the change succeeded.
+            crate::commands::player::ensure_app_icon(&handle);
             if let Err(e) = &result {
                 log::warn!("[fullscreen] immersive {} failed: {}", on, e);
             }
