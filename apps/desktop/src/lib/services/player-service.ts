@@ -583,6 +583,13 @@ async function doInitPlayer(): Promise<void> {
 			refreshSelectedTracks();
 		} else if (event.event === 'end-file' && event.reason === 'error') {
 			handleLoadError(event);
+		} else if (event.event === 'video-reconfig') {
+			// libmpv's Cocoa VO calls initApp() -> setAppIcon() on EVERY output
+			// (re)configuration (each loadfile, resolution change), not only when
+			// its window is first created, so the Dock tile flips to mpv's logo
+			// on every episode. video-reconfig is emitted right after that
+			// config, so claim the tile back here (no-op off macOS).
+			invoke('restore_app_icon').catch(() => {});
 		}
 	});
 

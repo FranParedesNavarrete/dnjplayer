@@ -372,7 +372,7 @@
 	/** Optimistic heart toggle; a DB failure rolls the heart back and raises a toast. */
 	async function handleToggleFavorite(entry: FsEntry) {
 		const key = favKey(entry);
-		if (pendingFav.has(key) || bulkBusy) return;
+		if (entry.entry_type !== 'folder' || pendingFav.has(key) || bulkBusy) return;
 		setPending(key, true);
 		try {
 			await writeFavorite(entry, !isFav(entry));
@@ -387,15 +387,18 @@
 	// Bulk action on the selection: if every selected item is already a favorite the
 	// button removes them, otherwise it adds the missing ones.
 	let selectedEntries = $derived(sourceEntries.filter((e) => selectedPaths.has(e.path)));
+	// Favorites are folders only (a series, not an episode), so the bulk button
+	// acts on the selected folders and ignores selected files.
+	let selectedFolders = $derived(selectedEntries.filter((e) => e.entry_type === 'folder'));
 	let allSelectedFav = $derived(
-		selectedEntries.length > 0 && selectedEntries.every((e) => favoritePaths.has(toDbKey('local', e.path)))
+		selectedFolders.length > 0 && selectedFolders.every((e) => favoritePaths.has(toDbKey('local', e.path)))
 	);
 
 	async function favoriteSelected() {
 		if (bulkBusy) return;
 		const adding = !allSelectedFav;
 		// Explicit target state, so the result never depends on a stale read.
-		const targets = selectedEntries.filter((e) => isFav(e) !== adding && !pendingFav.has(favKey(e)));
+		const targets = selectedFolders.filter((e) => isFav(e) !== adding && !pendingFav.has(favKey(e)));
 		if (targets.length === 0) return;
 		bulkBusy = true;
 		let changed = 0;
@@ -548,7 +551,7 @@
 
 	function handleEntryKeydown(e: KeyboardEvent, entry: FsEntry) {
 		if (e.key === 'Enter') handleEntryClick(entry);
-		else if (isFavoriteShortcut(e)) {
+		else if (entry.entry_type === 'folder' && isFavoriteShortcut(e)) {
 			e.preventDefault();
 			handleToggleFavorite(entry);
 		}
@@ -606,10 +609,12 @@
 				<button class="selection-clear-btn" onclick={clearSelection}>
 					{$t['browser.clearSelection']}
 				</button>
-				<button class="selection-fav-btn" onclick={favoriteSelected} disabled={bulkBusy}>
-					<Heart size={14} strokeWidth={2} fill={allSelectedFav ? 'currentColor' : 'none'} />
-					{$t[allSelectedFav ? 'fav.remove' : 'fav.add']}
-				</button>
+				{#if selectedFolders.length > 0}
+					<button class="selection-fav-btn" onclick={favoriteSelected} disabled={bulkBusy}>
+						<Heart size={14} strokeWidth={2} fill={allSelectedFav ? 'currentColor' : 'none'} />
+						{$t[allSelectedFav ? 'fav.remove' : 'fav.add']}
+					</button>
+				{/if}
 				<button class="selection-play-btn" onclick={playSelected} disabled={loadingSelection}>
 					{#if loadingSelection}
 						<span class="spinner-small"></span>
@@ -778,7 +783,6 @@
 							{/if}
 						</span>
 						<span class="entry-name">{entry.name}</span>
-						{#if isFav(entry)}<span class="sr-only">{$t['fav.state']}</span>{/if}
 						{#if watchedPaths.has(toDbKey('local', entry.path))}
 							<span class="watched-badge" title={$t['browser.watched']}>
 								<Check size={14} strokeWidth={2.5} />
@@ -786,11 +790,8 @@
 						{/if}
 						<span class="entry-size">{entry.size}</span>
 					</button>
-					<FavoriteButton
-						active={isFav(entry)}
-						label={favLabel(entry)}
-						onToggle={() => handleToggleFavorite(entry)}
-					/>
+					<!-- Favorites are folders only: keep the heart column so Play stays aligned. -->
+					<span class="fav-spacer" aria-hidden="true"></span>
 					<span class="row-end">
 						{#if loadingPlay === entry.name}
 							<span class="loading-badge">{loadingStep || $t['browser.loading']}</span>
@@ -987,6 +988,11 @@
 	.selection-clear-btn:hover {
 		background: var(--bg-tertiary);
 		color: var(--text-primary);
+	}
+
+	.fav-spacer {
+		flex-shrink: 0;
+		width: 30px;
 	}
 
 	.selection-fav-btn {
