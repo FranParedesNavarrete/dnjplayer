@@ -174,6 +174,8 @@ pub fn run() {
             commands::mega::mega_search,
             commands::mega::mega_get_webdav_url,
             commands::mega::mega_server_generation,
+            commands::mega::mega_file_info,
+            commands::mega::mega_find_same_file,
             commands::mega::mega_open_install_page,
             commands::local::local_list_dir,
             commands::local::local_list_roots,

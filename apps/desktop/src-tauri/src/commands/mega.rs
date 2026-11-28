@@ -1,4 +1,4 @@
-use crate::mega::{client, process, webdav};
+use crate::mega::{client, matching, process, webdav};
 use crate::util::size::format_size;
 use serde::Serialize;
 
@@ -521,6 +521,154 @@ fn parse_find_output(root: &str, output: &str) -> Vec<MegaEntry> {
     }
 
     entries
+}
+
+// ---------------------------------------------------------------------------
+// Rooms: file identity across accounts (ROOMS 3.4 / 9)
+//
+// Error strings carry the `megacmd:` code prefix and NEVER argv, paths or
+// names. Nothing below logs `find` output (it can print export links + keys).
+// ---------------------------------------------------------------------------
+
+/// Exact facts about one Mega file, as the host publishes them to a room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MegaFileInfo {
+    pub name: String,
+    pub size: u64,
+    pub mtime_utc: Option<i64>,
+}
+
+/// One same-size file in the guest's account. `mtime_utc` is `None` only when
+/// the follow-up `ls -l` failed or its date was unreadable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MegaMatch {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub mtime_utc: Option<i64>,
+}
+
+/// Whole-search budget. Each MEGAcmd call has its own 60 s cap in the runner;
+/// this stops us from starting yet another root once the total is spent.
+const FIND_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
+/// Cap on `ls -l` follow-ups (one process each) for the ambiguous case.
+const MAX_MATCHES: usize = 12;
+
+fn megacmd_err(e: client::ExecError) -> String {
+    match e {
+        client::ExecError::TimedOut(_) => "megacmd: timeout".to_string(),
+        client::ExecError::Unavailable(_) => "megacmd: unavailable".to_string(),
+        client::ExecError::Prompted => "megacmd: needs_input".to_string(),
+        client::ExecError::Failed(_) => "megacmd: command_failed".to_string(),
+    }
+}
+
+/// `ls -l` of one file: exact bytes and UTC mtime.
+fn ls_file(path: &str) -> Result<matching::LsEntry, String> {
+    // A leading '-' would be parsed as an option, and nothing here is a
+    // legitimate Mega path anyway (they start with '/').
+    if path.is_empty() || path.starts_with('-') {
+        return Err("megacmd: bad_path".to_string());
+    }
+    let out = client::exec_detailed(&["ls", "-l", "--time-format=ISO6081_WITH_TIME", path])
+        .map_err(megacmd_err)?;
+    let want = matching::base_name(path);
+    let files: Vec<matching::LsEntry> = out
+        .lines()
+        .filter_map(matching::parse_ls_long_line)
+        .filter(|e| e.is_file && e.size_bytes.is_some())
+        .collect();
+    // `ls` accepts globs, so a path with `*`/`?` can list several files.
+    let exact = files.iter().position(|e| e.name == want);
+    match (exact, files.len()) {
+        (Some(i), _) => Ok(files[i].clone()),
+        (None, 1) => Ok(files[0].clone()),
+        _ => Err("megacmd: not_found".to_string()),
+    }
+}
+
+/// Exact size and UTC mtime of a Mega file (host side).
+#[tauri::command]
+pub async fn mega_file_info(path: String) -> Result<MegaFileInfo, String> {
+    blocking(move || {
+        let e = ls_file(&path)?;
+        Ok(MegaFileInfo {
+            name: e.name,
+            size: e.size_bytes.unwrap_or(0),
+            mtime_utc: e.mtime_utc,
+        })
+    })
+    .await
+}
+
+/// Find files of the guest's account that could be the host's file.
+///
+/// Size-first (the byte count is exact, `find --size=+NB-NB`), over the cloud
+/// drive (`/`) plus every incoming share (MEGAcmd's `find /` does not cover
+/// `//from`, and each share has to be searched on its own, like `mega_search`).
+/// Then names are compared normalized (NFC, case, whitespace).
+///
+/// Result, best first: if some candidates are name-equal, only those (the
+/// frontend says "found" for exactly one, "choose" for several); otherwise all
+/// same-size files sorted by name similarity, which the frontend shows as
+/// "ambiguous". Empty = nothing with that size.
+#[tauri::command]
+pub async fn mega_find_same_file(name: String, size: u64) -> Result<Vec<MegaMatch>, String> {
+    blocking(move || find_same_file_blocking(&name, size)).await
+}
+
+fn find_same_file_blocking(name: &str, size: u64) -> Result<Vec<MegaMatch>, String> {
+    let started = std::time::Instant::now();
+    let size_arg = matching::size_exact_arg(size);
+
+    let mut roots = vec!["/".to_string()];
+    // Shares are best effort: a failing `mount` just means cloud-only search.
+    if let Ok(out) = client::exec(&["mount"]) {
+        roots.extend(parse_mount_shares(&out).into_iter().map(|s| s.path));
+    }
+
+    let mut candidates = Vec::new();
+    let mut ok_roots = 0usize;
+    let mut last_err: Option<String> = None;
+    for root in &roots {
+        if started.elapsed() > FIND_BUDGET {
+            last_err.get_or_insert_with(|| "megacmd: timeout".to_string());
+            break;
+        }
+        match client::exec_detailed(&["find", root, "--type=f", &size_arg]) {
+            Ok(out) => {
+                ok_roots += 1;
+                for path in out.lines().filter_map(matching::parse_find_path_line) {
+                    let name = matching::base_name(&path).to_string();
+                    candidates.push(matching::Candidate { path, name });
+                }
+            }
+            // A revoked share must not sink the search; keep the error in case
+            // every root fails.
+            Err(e) => last_err = Some(megacmd_err(e)),
+        }
+    }
+    if ok_roots == 0 {
+        return Err(last_err.unwrap_or_else(|| "megacmd: command_failed".to_string()));
+    }
+
+    let (ranked, _name_equal) = matching::rank_candidates(candidates, name);
+    Ok(ranked
+        .into_iter()
+        .take(MAX_MATCHES)
+        .map(|c| {
+            // Best effort: a missing date does not make the match invalid.
+            let mtime_utc = ls_file(&c.path).ok().and_then(|e| e.mtime_utc);
+            MegaMatch {
+                path: c.path,
+                name: c.name,
+                size,
+                mtime_utc,
+            }
+        })
+        .collect())
 }
 
 #[tauri::command]
