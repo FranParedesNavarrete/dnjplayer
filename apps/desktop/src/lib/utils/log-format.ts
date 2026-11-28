@@ -36,20 +36,31 @@ function formatError(err: Error): string {
 	return body.length > MAX_STACK_CHARS ? `${body.slice(0, MAX_STACK_CHARS)}…` : body;
 }
 
-/** JSON.stringify that survives circular refs, BigInt and nested Errors. */
+/**
+ * JSON.stringify that survives circular refs, BigInt and nested Errors.
+ *
+ * Only a reference to one of the value's own ANCESTORS is "[Circular]"; the same
+ * object appearing twice in different branches is serialized both times.
+ */
 function stringifySafe(value: object): string {
-	const seen = new WeakSet<object>();
+	// Ancestors of the node being visited: `orig` is the input object, `out` what
+	// the replacer returned for it (the holder JSON.stringify passes as `this`).
+	const stack: { orig: object; out: object }[] = [];
 	try {
-		const text = JSON.stringify(value, (_key, v: unknown) => {
+		const text = JSON.stringify(value, function (this: unknown, _key: string, v: unknown) {
 			if (typeof v === 'bigint') return `${v}n`;
+			if (typeof v !== 'object' || v === null) return v;
+
+			// Unwind to the holder of this value.
+			while (stack.length > 0 && stack[stack.length - 1].out !== this) stack.pop();
+			if (stack.some((a) => a.orig === v)) return '[Circular]';
+
+			let out: object = v;
 			if (v instanceof Error) {
-				return { name: v.name, message: v.message, stack: v.stack };
+				out = { name: v.name, message: v.message, stack: v.stack, cause: v.cause };
 			}
-			if (typeof v === 'object' && v !== null) {
-				if (seen.has(v)) return '[Circular]';
-				seen.add(v);
-			}
-			return v;
+			stack.push({ orig: v, out });
+			return out;
 		});
 		// JSON.stringify returns undefined for e.g. a function-only value.
 		return text ?? String(value);

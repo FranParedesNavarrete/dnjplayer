@@ -35,6 +35,18 @@ describe('formatLogArg', () => {
 		expect(out).toContain('"name":"a"');
 	});
 
+	it('does not mark a repeated, non-circular reference as circular', () => {
+		const shared = { n: 1 };
+		const out = formatLogArg({ a: shared, b: shared, list: [shared, shared] });
+		expect(out).not.toContain('[Circular]');
+		expect(out).toBe('{"a":{"n":1},"b":{"n":1},"list":[{"n":1},{"n":1}]}');
+	});
+
+	it('serializes Error.cause', () => {
+		const err = new Error('outer', { cause: new Error('root cause') });
+		expect(formatLogArg({ err })).toContain('root cause');
+	});
+
 	it('survives BigInt, top-level and nested', () => {
 		expect(formatLogArg(10n)).toBe('10n');
 		expect(formatLogArg({ n: 5n })).toBe('{"n":"5n"}');
