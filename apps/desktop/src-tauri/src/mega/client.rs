@@ -411,17 +411,20 @@ fn try_exec(
     Err(ExecError::Unavailable(last_err))
 }
 
-/// How long the availability probe may take. `mega-exec version` talks to the
-/// server (and may even start it), so it is bounded like every other command.
+/// How long the availability probe waits for an answer. `mega-exec version` talks
+/// to the server and may have to boot it, so a cold start can exceed this.
 const AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Run `candidate [args]` and report whether it exited successfully in time.
-fn probe(candidate: &str, args: &[&str]) -> bool {
+/// Does `candidate` exist and start? "Installed" means the binary could be
+/// spawned, NOT that it answered in time or exited 0: a cold MEGAcmd start can
+/// outlast the timeout, and the server being down is a different problem from
+/// MEGAcmd being missing (`mega_check_status` reports those separately).
+fn binary_runs(candidate: &str, args: &[&str]) -> bool {
     let mut cmd = hidden_command(candidate);
     cmd.args(args);
-    matches!(
+    !matches!(
         run_with_timeout(&mut cmd, AVAILABILITY_TIMEOUT, false),
-        Ok(done) if done.status.success()
+        Err(RunError::Spawn(_))
     )
 }
 
@@ -430,10 +433,10 @@ fn probe(candidate: &str, args: &[&str]) -> bool {
 pub fn is_available() -> bool {
     binary_candidates("mega-exec")
         .iter()
-        .any(|c| probe(c, &["version"]))
+        .any(|c| binary_runs(c, &["version"]))
         || binary_candidates("mega-version")
             .iter()
-            .any(|c| probe(c, &[]))
+            .any(|c| binary_runs(c, &[]))
 }
 
 /// Get MEGAcmd version string
@@ -543,6 +546,17 @@ mod tests {
                 _ => panic!("expected a spawn error"),
             }
         }
+    }
+
+    #[test]
+    fn a_missing_binary_is_not_installed() {
+        assert!(!binary_runs("/nonexistent/dnjplayer-test-binary", &[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_binary_counts_as_installed_even_if_it_fails() {
+        assert!(binary_runs("sh", &["-c", "exit 3"]));
     }
 
     #[test]
