@@ -1,0 +1,6 @@
+/Folder With Spaces: 
+FLAGS VERS      SIZE             DATE       NAME
+----    1    349595424 2022-09-28T10:34:50 01 Beta, Gamma Delta .mkv
+----    1    351331609 2022-09-29T18:51:11 02 Beta, Gamma Delta.mkv
+----    1   1028640703 2021-12-02T19:13:14 Show [Alpha] (v2) 100% #3 & more.mkv
+d---    -            - 2026-04-03T19:07:34 Sub Folder

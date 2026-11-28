@@ -756,6 +756,7 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-sql",
  "tauri-plugin-updater",
+ "unicode-normalization",
  "windows 0.58.0",
 ]
 
