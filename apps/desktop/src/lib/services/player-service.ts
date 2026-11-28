@@ -310,7 +310,7 @@ let loadGeneration = 0;
 // it survives; this section is the bridge. Everything about *which* positions
 // are worth keeping lives in utils/resume.ts, which is pure and unit tested.
 //
-// Sampling policy: every 60 s while a file is loaded, plus on every pause, on
+// Sampling policy: every 15 s (POSITION_SAVE_INTERVAL_MS) while a file is loaded, plus on every pause, on
 // stop/unload, on EOF, and before loading the next file. The periodic tick is
 // what covers the case the other hooks cannot — the app being killed, losing
 // power, or crashing — so at worst a minute of progress is lost.
@@ -628,7 +628,7 @@ function handleLoadError(event: { error?: number; file_error?: string }): void {
 function reportLoadFailure(detail: string): void {
 	playbackError.set(detail);
 	exitFullscreen().catch((e) => log.warn('[player] Could not leave fullscreen:', e));
-	// The 60 s position tick would otherwise keep writing to SQLite for the rest
+	// The periodic position tick would otherwise keep writing to SQLite for the rest
 	// of the session, against a file that is not playing.
 	stopPositionTimer();
 	currentResumeTarget = null;
@@ -726,7 +726,7 @@ async function prepareForNextFile(url: string): Promise<void> {
 
 	// Resume. `start` is applied by mpv while OPENING the file, so playback
 	// begins at the right place; seeking after `file-loaded` would instead cost a
-	// full re-buffer over WebDAV (CLAUDE.md #4) and download the opening bytes
+	// full re-buffer over WebDAV (see "Resume" in CLAUDE.md) and download the opening bytes
 	// for nothing. It is written on EVERY load, 'none' included, because `start`
 	// is a global option: leaving the previous file's value behind would make the
 	// next one jump too.
@@ -893,7 +893,7 @@ export async function hideMpvOverlay(): Promise<void> {
 	if (!(isMacOS || isWindows)) return;
 	mpvWindowAttached = false;
 	// The pause below persists the position; after that the periodic tick has
-	// nothing left to do and would keep writing every 60 s for the rest of the
+	// nothing left to do and would keep writing every 15 s for the rest of the
 	// session. startPositionTimer() is idempotent, so returning to the player
 	// re-arms it.
 	stopPositionTimer();
