@@ -200,6 +200,14 @@ const RENDER_OPTIONS = {
 	'video-sync': 'display-resample',
 	'auto-window-resize': 'no',
 	'volume-max': 150,
+	// Interleaved float. mpv's default for most decoders is PLANAR float, and some USB
+	// DACs (measured 2026-11-29 on a C-Media "USB Audio Device") reject that layout in
+	// CoreAudio ("unable to set the input channel layout on the audio unit", -50). mpv
+	// then silently falls back to ao=avfoundation, whose AVSampleBufferAudioRenderer
+	// keeps a hard-coded 2 s buffer (ao_avfoundation.m: device_buffer = samplerate * 2),
+	// so volume and mute took ~1-2 s to be heard. With 'float' CoreAudio opens fine.
+	// Harmless elsewhere: every AO accepts interleaved float.
+	'audio-format': 'float',
 } as const;
 
 /**

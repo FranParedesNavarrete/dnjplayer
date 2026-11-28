@@ -1,6 +1,7 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
-	import { Users, ArrowLeft } from 'lucide-svelte';
+	import { onMount, tick } from 'svelte';
+	import { Users, ArrowLeft, Plus, LogIn, ClipboardPaste, Loader2, CheckCircle2, AlertTriangle } from 'lucide-svelte';
+	import { notify } from '$lib/stores/notifications';
 	import { t } from '$lib/i18n';
 	import { roomRole, roomStatus, roomEndedReason } from '$lib/stores/room';
 	import { createRoom, joinRoom, leaveRoom } from '$lib/services/room-service';
@@ -13,6 +14,11 @@
 	let invite = $state('');
 	// "Back" from the ended screen: hide it locally until a new attempt starts.
 	let dismissed = $state(false);
+	let joinBtn = $state<HTMLButtonElement>();
+
+	const INVITE_PREFIX = 'dnjroom1:';
+	const inviteLooksValid = $derived(invite.trim().startsWith(INVITE_PREFIX));
+	const inviteInvalid = $derived(invite.trim().length > 0 && !inviteLooksValid);
 
 	onMount(() => {
 		try {
@@ -49,6 +55,23 @@
 		await joinRoom(invite.trim(), displayName.trim());
 	}
 
+	// Reads the clipboard through the webview. WKWebView may deny it (it only
+	// allows a user-gesture read behind a system "Paste" bubble); no Tauri
+	// permission is added for this, the fallback is "use Cmd+V".
+	async function onPaste() {
+		try {
+			const text = (await navigator.clipboard.readText()).trim();
+			if (!text) throw new Error('empty');
+			invite = text;
+			if (text.startsWith(INVITE_PREFIX)) {
+				await tick();
+				joinBtn?.focus();
+			}
+		} catch {
+			notify('info', $t['room.paste.failed']);
+		}
+	}
+
 	async function onBack() {
 		dismissed = true;
 		await leaveRoom();
@@ -70,8 +93,6 @@
 			<button class="btn-primary" onclick={onBack}><ArrowLeft size={16} /> {$t['room.back']}</button>
 		</div>
 	{:else}
-		<p class="hint">{$t['room.sameFileHint']}</p>
-
 		<label class="field name-field">
 			<span>{$t['room.displayName']}</span>
 			<input
@@ -85,19 +106,31 @@
 
 		<div class="cards">
 			<section class="card">
+				<span class="card-icon"><Plus size={20} strokeWidth={2} /></span>
 				<h3>{$t['room.createTitle']}</h3>
 				<p class="hint">{$t['room.createHint']}</p>
 				<button class="btn-primary" disabled={busy || !nameOk} onclick={onCreate}>
-					{$roomStatus === 'creating' ? $t['room.creating'] : $t['room.createBtn']}
+					{#if $roomStatus === 'creating'}
+						<Loader2 size={16} class="spin" />{$t['room.creating']}
+					{:else}
+						<Plus size={16} strokeWidth={2.2} />{$t['room.createBtn']}
+					{/if}
 				</button>
 			</section>
 
 			<section class="card">
+				<span class="card-icon alt"><LogIn size={20} strokeWidth={2} /></span>
 				<h3>{$t['room.joinTitle']}</h3>
 				<p class="hint">{$t['room.joinHint']}</p>
-				<label class="field">
-					<span>{$t['room.invite']}</span>
+				<div class="field">
+					<div class="field-row">
+						<label for="room-invite">{$t['room.invite']}</label>
+						<button class="btn-ghost" type="button" disabled={busy} onclick={onPaste}>
+							<ClipboardPaste size={14} strokeWidth={2} />{$t['room.paste']}
+						</button>
+					</div>
 					<textarea
+						id="room-invite"
 						rows="3"
 						bind:value={invite}
 						placeholder={$t['room.invitePlaceholder']}
@@ -105,12 +138,42 @@
 						spellcheck="false"
 						autocomplete="off"
 					></textarea>
-				</label>
-				<button class="btn-primary" disabled={busy || !nameOk || invite.trim().length === 0} onclick={onJoin}>
-					{$roomStatus === 'connecting' ? $t['room.connecting'] : $t['room.joinBtn']}
+					{#if inviteLooksValid}
+						<span class="valid"><CheckCircle2 size={13} />{$t['room.invite.valid']}</span>
+					{:else if inviteInvalid}
+						<span class="invalid"><AlertTriangle size={13} />{$t['room.invite.invalid']}</span>
+					{/if}
+				</div>
+				<button
+					bind:this={joinBtn}
+					class="btn-secondary"
+					disabled={busy || !nameOk || !inviteLooksValid}
+					onclick={onJoin}
+				>
+					{#if $roomStatus === 'connecting'}
+						<Loader2 size={16} class="spin" />{$t['room.connecting']}
+					{:else}
+						<LogIn size={16} strokeWidth={2.2} />{$t['room.joinBtn']}
+					{/if}
 				</button>
 			</section>
 		</div>
+
+		<section class="how">
+			<h4>{$t['room.how.title']}</h4>
+			<ol>
+				{#each [1, 2, 3] as n (n)}
+					<li>
+						<span class="step-n">{n}</span>
+						<div>
+							<b>{$t[`room.how.${n}.title`]}</b>
+							<p>{$t[`room.how.${n}.desc`]}</p>
+						</div>
+					</li>
+				{/each}
+			</ol>
+			<p class="hint">{$t['room.sameFileHint']}</p>
+		</section>
 	{/if}
 </div>
 
@@ -153,6 +216,19 @@
 		flex-direction: column;
 		gap: 12px;
 		color: var(--text-primary);
+	}
+	.card-icon {
+		display: grid;
+		place-items: center;
+		width: 38px;
+		height: 38px;
+		border-radius: 10px;
+		background: color-mix(in srgb, var(--accent) 18%, transparent);
+		color: var(--accent);
+	}
+	.card-icon.alt {
+		background: var(--bg-tertiary);
+		color: var(--text-secondary);
 	}
 	.card h3 {
 		margin: 0;
@@ -204,6 +280,124 @@
 	}
 	.btn-primary:hover:not(:disabled) {
 		background: var(--accent-hover);
+	}
+	.btn-secondary {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		align-self: flex-start;
+		background: transparent;
+		color: var(--accent);
+		border: 1px solid var(--accent);
+		padding: 8px 18px;
+		border-radius: 6px;
+		font-weight: 600;
+		font-size: 0.9rem;
+		cursor: pointer;
+	}
+	.btn-secondary:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--accent) 12%, transparent);
+	}
+	.btn-secondary:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+	.btn-ghost {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		background: var(--bg-tertiary);
+		color: var(--text-primary);
+		border: 1px solid var(--border);
+		padding: 3px 9px;
+		border-radius: 6px;
+		font-size: 0.78rem;
+		cursor: pointer;
+	}
+	.btn-ghost:hover:not(:disabled) {
+		border-color: var(--accent);
+	}
+	.btn-ghost:disabled {
+		opacity: 0.5;
+	}
+	.btn-primary:focus-visible,
+	.btn-secondary:focus-visible,
+	.btn-ghost:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+	}
+	.field-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+	}
+	.valid,
+	.invalid {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		font-size: 0.78rem;
+	}
+	.valid {
+		color: var(--success);
+	}
+	.invalid {
+		color: var(--warning);
+	}
+	.how {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+	}
+	.how h4 {
+		margin: 0;
+		font-size: 0.85rem;
+		font-weight: 600;
+		color: var(--text-secondary);
+	}
+	.how ol {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+		gap: 12px;
+	}
+	.how li {
+		display: flex;
+		gap: 10px;
+		align-items: flex-start;
+	}
+	.how p {
+		margin: 2px 0 0;
+		font-size: 0.82rem;
+		color: var(--text-secondary);
+	}
+	.step-n {
+		display: grid;
+		place-items: center;
+		width: 24px;
+		height: 24px;
+		border-radius: 50%;
+		background: var(--bg-tertiary);
+		border: 1px solid var(--border);
+		font-size: 0.78rem;
+		font-weight: 700;
+		flex-shrink: 0;
+	}
+	:global(.room-page .spin) {
+		animation: room-page-spin 1s linear infinite;
+	}
+	@keyframes room-page-spin {
+		to {
+			transform: rotate(360deg);
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		:global(.room-page .spin) {
+			animation: none;
+		}
 	}
 	.btn-primary:disabled {
 		opacity: 0.5;
