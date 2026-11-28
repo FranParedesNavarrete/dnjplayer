@@ -1731,7 +1731,14 @@ export async function playPrev(): Promise<boolean> {
 	return playAt(idx - 1);
 }
 
-/** Advance to the next item once, guarded against re-entry. */
+/**
+ * Advance to the next item once, guarded against re-entry.
+ *
+ * The ONLY trigger is mpv's `eof-reached` (see the observer in doInitPlayer):
+ * `keep-open=always` parks mpv at EOF even with a pre-opened next entry, so the
+ * signal is reliable. A former "time-pos >= duration - 1" fallback advanced
+ * whenever the user paused or seeked within a second of the end, so it is gone.
+ */
 function triggerAutoAdvance(): void {
 	if (autoAdvancing) return;
 	const items = get(playlist);
@@ -1741,12 +1748,4 @@ function triggerAutoAdvance(): void {
 	playNext().finally(() => {
 		autoAdvancing = false;
 	});
-}
-
-export function checkAutoAdvance(timePos: number | null, dur: number | null): void {
-	if (!timePos || !dur || dur <= 5) return;
-	// Fallback heuristic; the primary trigger is mpv's eof-reached property.
-	if (timePos >= dur - 1) {
-		triggerAutoAdvance();
-	}
 }

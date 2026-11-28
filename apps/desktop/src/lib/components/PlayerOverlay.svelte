@@ -47,7 +47,6 @@
 		loadShaderPreset,
 		playNext,
 		playPrev,
-		checkAutoAdvance,
 		cycleAudioTrack,
 		cycleSubtitleTrack,
 		setSubtitleDelay,
@@ -182,11 +181,6 @@
 	// message would vanish exactly when the user starts wondering.
 	$effect(() => {
 		controlsPinned.set(panel !== 'none' || (!chromeOverVideo && showSpinner));
-	});
-
-	// Auto-advance to the next item when the current video ends.
-	$effect(() => {
-		checkAutoAdvance($currentTime, $duration);
 	});
 
 	// A new file invalidates the subtitle delay we are tracking locally.
