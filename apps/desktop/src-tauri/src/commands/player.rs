@@ -277,14 +277,20 @@ fn do_attach_mpv_macos(app: tauri::AppHandle, mpv_window_ptr: i64) -> Result<(),
 pub async fn hide_mpv_window(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let Some(ptr) = mac_mpv_window_ptr(&app)? else {
+        if mac_mpv_window_ptr(&app)?.is_none() {
             return Ok(()); // never attached: nothing to hide
-        };
+        }
         // Fire-and-forget: the caller doesn't need the result, and blocking a tokio
         // worker on the main thread here caused stalls in the previous design.
+        // The pointer is read INSIDE the closure: a re-attach (which releases the
+        // previous window) also runs on the main thread, so the slot cannot change
+        // between reading it and using it.
+        let app_handle = app.clone();
         app.run_on_main_thread(move || {
-            let win = unsafe { mac_mpv_window_ref(ptr) };
-            win.setAlphaValue(0.0);
+            if let Ok(Some(ptr)) = mac_mpv_window_ptr(&app_handle) {
+                let win = unsafe { mac_mpv_window_ref(ptr) };
+                win.setAlphaValue(0.0);
+            }
         })
         .map_err(|e| format!("Failed to dispatch to main thread: {}", e))?;
         Ok(())
@@ -325,11 +331,16 @@ pub async fn resize_mpv_window(
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let ptr = mac_mpv_window_ptr(&app)?.ok_or("mpv window not attached")?;
-        // Fire-and-forget (see hide_mpv_window). Layout events can arrive in bursts
-        // during a window resize; the main thread applies them in order.
+        // Off-thread check only for the error contract; the pointer used is the
+        // one read inside the closure (see hide_mpv_window).
+        mac_mpv_window_ptr(&app)?.ok_or("mpv window not attached")?;
+        // Fire-and-forget. Layout events can arrive in bursts during a window
+        // resize; the main thread applies them in order.
         let app_handle = app.clone();
         app.run_on_main_thread(move || {
+            let Ok(Some(ptr)) = mac_mpv_window_ptr(&app_handle) else {
+                return; // detached meanwhile
+            };
             if let Err(e) = do_resize_mpv_macos(&app_handle, ptr, x, y, width, height) {
                 log::warn!("[player] resize failed: {}", e);
             }
@@ -538,8 +549,11 @@ fn mac_mpv_window_ptr(app: &tauri::AppHandle) -> Result<Option<isize>, String> {
 
 /// Turn the stored pointer back into a window reference.
 ///
-/// SAFETY: the pointer was retained in `do_attach_mpv_macos` and is never released,
-/// so it stays valid while stored. Must only be called on the main thread.
+/// SAFETY: the pointer was retained in `do_attach_mpv_macos`, which releases it
+/// only when a different window replaces it, and does so ON THE MAIN THREAD while
+/// clearing the slot. So `ptr` is valid only if it was read from the slot on the
+/// main thread and is used in that same main-thread turn: never carry it across
+/// `run_on_main_thread` (read the slot inside the closure) or store it elsewhere.
 #[cfg(target_os = "macos")]
 unsafe fn mac_mpv_window_ref<'a>(ptr: isize) -> &'a objc2_app_kit::NSWindow {
     &*(ptr as *const objc2_app_kit::NSWindow)
