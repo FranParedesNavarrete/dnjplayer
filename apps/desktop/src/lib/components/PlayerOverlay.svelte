@@ -55,6 +55,8 @@
 	import TracksPanel from './player/TracksPanel.svelte';
 	import SpeedPanel from './player/SpeedPanel.svelte';
 	import VideoPanel from './player/VideoPanel.svelte';
+	import RoomPanel from './player/RoomPanel.svelte';
+	import { roomRole, members, pendingJoins } from '$lib/stores/room';
 	import {
 		Play,
 		Pause,
@@ -74,6 +76,7 @@
 		RotateCcw,
 		RotateCw,
 		X,
+		Users,
 	} from 'lucide-svelte';
 	import { t } from '$lib/i18n';
 	import { log } from '$lib/log';
@@ -95,7 +98,7 @@
 	const SPEED_BOOST_HOLD_MS = 220;
 	const SPEED_BOOST_RATE = 2;
 
-	type Panel = 'none' | 'tracks' | 'speed' | 'video';
+	type Panel = 'none' | 'tracks' | 'speed' | 'video' | 'room';
 	let panel = $state<Panel>('none');
 
 	let pointerInTop = $state(false);
@@ -519,11 +522,12 @@
 
 			// Playback speed: [ / ]
 			case '[':
-				setSpeed(Math.max(($speedStore ?? 1.0) - 0.25, 0.25));
+				// A guest's speed follows the host (room sync owns it).
+				if ($roomRole !== 'guest') setSpeed(Math.max(($speedStore ?? 1.0) - 0.25, 0.25));
 				e.preventDefault();
 				break;
 			case ']':
-				setSpeed(Math.min(($speedStore ?? 1.0) + 0.25, 2.0));
+				if ($roomRole !== 'guest') setSpeed(Math.min(($speedStore ?? 1.0) + 0.25, 2.0));
 				e.preventDefault();
 				break;
 
@@ -613,7 +617,14 @@
 			<ChevronLeft size={22} strokeWidth={2} />
 		</button>
 		<span class="video-title">{$currentVideoTitle ?? $filename ?? ''}</span>
-		<div class="top-actions"></div>
+		<div class="top-actions">
+			{#if $roomRole !== 'none'}
+				<span class="room-chip">
+					<Users size={13} strokeWidth={2} />
+					{$t['room.chip'].replace('{n}', String(Math.max($members.length, 1)))}
+				</span>
+			{/if}
+		</div>
 	</div>
 
 	<!-- Bottom layer: panels, timeline, action row. -->
@@ -633,6 +644,7 @@
 					<span>
 						{#if panel === 'tracks'}{$t['player.tracks']}
 						{:else if panel === 'speed'}{$t['player.speed']}
+						{:else if panel === 'room'}{$t['room.panelTitle']}
 						{:else}{$t['player.adjustments']}{/if}
 					</span>
 					<button class="icon-btn small" onclick={() => (panel = 'none')} title={$t['player.close']}>
@@ -647,6 +659,8 @@
 					/>
 				{:else if panel === 'speed'}
 					<SpeedPanel />
+				{:else if panel === 'room'}
+					<RoomPanel />
 				{:else}
 					<VideoPanel />
 				{/if}
@@ -747,6 +761,22 @@
 						aria-label={$t['player.tracks']} data-tip={$t['player.tracks']}
 					>
 						<Captions size={18} strokeWidth={2} />
+					</button>
+				{/if}
+
+				{#if $roomRole !== 'none' || panel === 'room'}
+					<button
+						class="icon-btn room-btn"
+						class:active={panel === 'room'}
+						class:pulse={$pendingJoins.length > 0 && panel !== 'room'}
+						onclick={() => togglePanel('room')}
+						data-panel-toggle
+						aria-label={$t['room.openPanel']} data-tip={$t['room.openPanel']}
+					>
+						<Users size={18} strokeWidth={2} />
+						{#if $pendingJoins.length > 0}
+							<span class="btn-tag">{$pendingJoins.length}</span>
+						{/if}
 					</button>
 				{/if}
 
@@ -1187,6 +1217,29 @@
 
 	.icon-btn.small {
 		padding: 2px 4px;
+	}
+
+	.room-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		padding: 3px 9px;
+		border-radius: 12px;
+		font-size: 0.75rem;
+		background: var(--ov-chip);
+		border: 1px solid var(--ov-chip-border);
+		color: var(--ov-text);
+	}
+
+	.room-btn.pulse {
+		color: var(--warning, #d29922);
+		animation: room-pulse 1.2s ease-in-out infinite;
+	}
+
+	@keyframes room-pulse {
+		50% {
+			opacity: 0.45;
+		}
 	}
 
 	.btn-tag {

@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import { isConnected, userEmail } from '$lib/stores/mega';
 	import { playerActive, playerFullscreen } from '$lib/stores/player-ui';
+	import { roomRole, pendingJoins } from '$lib/stores/room';
 	import { theme } from '$lib/stores/theme';
 	import { megaCheckStatus } from '$lib/services/mega-service';
 	import { page } from '$app/stores';
@@ -12,7 +13,7 @@
 	import { checkForUpdates } from '$lib/services/update-service';
 	import UpdateBanner from '$lib/components/UpdateBanner.svelte';
 	import ToastHost from '$lib/components/ToastHost.svelte';
-	import { Clock, CloudDownload, HardDrive, Zap, Settings, Play, Sun, Moon, PanelLeftClose, PanelLeftOpen } from 'lucide-svelte';
+	import { Clock, CloudDownload, HardDrive, Zap, Settings, Play, Users, Sun, Moon, PanelLeftClose, PanelLeftOpen } from 'lucide-svelte';
 
 	let { children } = $props();
 	let collapsed = $state(false);
@@ -63,6 +64,7 @@
 		{ href: '/history', labelKey: 'nav.history', icon: Clock },
 		{ href: '/player', labelKey: 'nav.player', icon: Play },
 		{ href: '/queue', labelKey: 'nav.queue', icon: Zap },
+		{ href: '/room', labelKey: 'nav.room', icon: Users },
 		{ href: '/settings', labelKey: 'nav.settings', icon: Settings },
 	];
 </script>
@@ -108,9 +110,15 @@
 					>
 						<span class="nav-icon">
 							<item.icon size={18} strokeWidth={1.8} />
+							{#if item.href === '/room' && ($roomRole !== 'none' || $pendingJoins.length > 0)}
+								<span class="room-dot" class:attention={$pendingJoins.length > 0}></span>
+							{/if}
 						</span>
 						{#if !collapsed}
 							<span class="nav-label">{$t[item.labelKey]}</span>
+							{#if item.href === '/room' && $pendingJoins.length > 0}
+								<span class="room-badge">{$pendingJoins.length}</span>
+							{/if}
 						{/if}
 					</a>
 				</li>
@@ -248,9 +256,38 @@
 	}
 
 	.nav-icon {
+		position: relative;
 		display: flex;
 		align-items: center;
 		flex-shrink: 0;
+	}
+
+	.room-dot {
+		position: absolute;
+		top: -2px;
+		right: -3px;
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		background: var(--success);
+		border: 1.5px solid var(--bg-secondary);
+	}
+
+	.room-dot.attention {
+		background: var(--warning);
+	}
+
+	.room-badge {
+		margin-left: auto;
+		min-width: 18px;
+		padding: 0 5px;
+		border-radius: 9px;
+		background: var(--warning);
+		color: var(--bg-primary);
+		font-size: 0.7rem;
+		font-weight: 700;
+		text-align: center;
+		line-height: 18px;
 	}
 
 	.sidebar-footer {

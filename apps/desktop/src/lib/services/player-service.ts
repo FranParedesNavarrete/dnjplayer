@@ -304,6 +304,83 @@ let initPromise: Promise<void> | null = null;
 // Bumped on every loadVideo(). Async track reads compare against it so a reply
 // for the previous file can't overwrite the current file's tracks.
 let loadGeneration = 0;
+
+// --- Room hooks (room-agnostic) ----------------------------------------------
+//
+// player-service knows nothing about rooms. room-service plugs in through three
+// hooks, all null/off outside a room, where every path behaves exactly as
+// before:
+//  - the playback INTERCEPTOR sees every user playback action (pause, seek,
+//    next/prev, queue jump, loading another file, the auto-play after a queue
+//    load) and may swallow it: a guest turns it into a request to the host or
+//    refuses it with a toast; a host holds the auto-play until its guests are
+//    ready. Volume, tracks, video adjustments, Anime4K and speed are never
+//    intercepted.
+//  - FOLLOWER MODE turns off auto-advance and the queue pre-open (a guest's
+//    items come from the host).
+//  - the LOAD LISTENER hears every item mpv accepts, whatever the route (the
+//    browsers, history, the queue, next/prev, auto-advance, the warm pre-open).
+// Plus the sync factor (setSyncFactor) and the bypassing seekExact()/setPause().
+
+export type PlaybackAction =
+	| { kind: 'toggle_pause' }
+	/** Absolute target (s), relative seeks already resolved. */
+	| { kind: 'seek'; posS: number }
+	| { kind: 'next' }
+	| { kind: 'prev' }
+	/** A jump to a queue index (the queue page). */
+	| { kind: 'play_at'; index: number }
+	/** loadVideo() of anything (browsers, history). */
+	| { kind: 'load' }
+	/** The automatic un-pause after a queue load / a stream retry. */
+	| { kind: 'autoplay' };
+
+/** Return true to SWALLOW the action (the interceptor handled or refused it). */
+export type PlaybackInterceptor = (action: PlaybackAction) => boolean;
+
+export interface LoadedItemEvent {
+	/** The queue item mpv just accepted (null only if the queue is inconsistent). */
+	item: PlaylistItem | null;
+	index: number;
+	/** Where the file starts (s): the resume / startAt value, null = beginning. */
+	startAt: number | null;
+}
+
+let interceptor: PlaybackInterceptor | null = null;
+let followerMode = false;
+let loadListener: ((event: LoadedItemEvent) => void) | null = null;
+/** `start` written for the file being loaded (see prepareForNextFile). */
+let lastLoadStartAt: number | null = null;
+
+/** User speed vs the room's sync factor (see setSyncFactor). */
+let userSpeed = 1;
+let syncFactor = 1;
+/** Our last few `speed` writes, to map observed values back (observedSpeedToUser). */
+const recentSpeedWrites: { effective: number; user: number }[] = [];
+
+export function setPlaybackInterceptor(fn: PlaybackInterceptor | null): void {
+	interceptor = fn;
+}
+
+/** Guest of a room: no auto-advance, no pre-open. Turning it on drops a pending pre-open. */
+export function setFollowerMode(on: boolean): void {
+	followerMode = on;
+	if (on) void cancelPreopen();
+}
+
+export function setLoadListener(fn: ((event: LoadedItemEvent) => void) | null): void {
+	loadListener = fn;
+}
+
+function intercepted(action: PlaybackAction): boolean {
+	if (!interceptor) return false;
+	try {
+		return interceptor(action);
+	} catch (e) {
+		log.warn('[player] playback interceptor threw:', e);
+		return false;
+	}
+}
 // Watchdog timer id, so it can be cancelled on teardown or on the next file.
 
 // --- Resume position ---------------------------------------------------------
@@ -487,7 +564,7 @@ async function doInitPlayer(): Promise<void> {
 					if (typeof data === 'number') volume.set(data);
 					break;
 				case 'speed':
-					if (typeof data === 'number') speed.set(data);
+					if (typeof data === 'number') speed.set(observedSpeedToUser(data));
 					break;
 				case 'track-list':
 					// Ignored when the fallback strategy is active — see
@@ -556,6 +633,10 @@ async function doInitPlayer(): Promise<void> {
 						// Finished: drop any stored resume point so the next play
 						// starts over instead of jumping to the last minute.
 						void persistPlaybackPosition();
+						// A room guest follows the host's items: no auto-advance, no
+						// markQueueFinished and no fullscreen exit at the end of each
+						// episode (ROOMS.md §4.6). The host's LoadItem moves it on.
+						if (followerMode) break;
 						const items = get(playlist);
 						const idx = get(playlistIndex);
 						if (idx < items.length - 1) {
@@ -684,8 +765,10 @@ function retryWithFreshUrl(): boolean {
 	void (async () => {
 		try {
 			const url = await resolvePlayableUrl(item);
-			await loadVideo(url, item.name);
-			await setProperty('pause', 'no');
+			// Re-loading the item already playing, so the room gate (if any) must
+			// not block it; un-pausing, however, is the room's call on a guest.
+			await loadVideo(url, item.name, { bypassInterceptor: true });
+			if (!intercepted({ kind: 'autoplay' })) await setProperty('pause', 'no');
 		} catch (e) {
 			log.error('[player] Retry with a fresh WebDAV URL also failed:', e);
 			reportLoadFailure(e instanceof Error ? e.message : String(e));
@@ -708,7 +791,7 @@ function retryWithFreshUrl(): boolean {
  * incoming file's key, a leaked `start`), and the warm path would have
  * reintroduced all of them by skipping loadVideo() entirely.
  */
-async function prepareForNextFile(url: string): Promise<void> {
+async function prepareForNextFile(url: string, startAt?: number | null): Promise<void> {
 	// Record where the OUTGOING file was before anything about it is reset.
 	// Auto-advance and "play the next episode" both come through here.
 	await persistPlaybackPosition();
@@ -751,8 +834,16 @@ async function prepareForNextFile(url: string): Promise<void> {
 	// for nothing. It is written on EVERY load, 'none' included, because `start`
 	// is a global option: leaving the previous file's value behind would make the
 	// next one jump too.
+	//
+	// An explicit `startAt` (a room guest joining at the room's position) wins
+	// over the stored resume point, and goes through the same `start` option for
+	// the same reason: it must be applied BEFORE loadfile, never as a seek.
 	currentResumeTarget = currentResumeKey();
-	const resumeAt = await readResumePosition(currentResumeTarget?.key);
+	const resumeAt =
+		typeof startAt === 'number' && Number.isFinite(startAt)
+			? Math.max(0, startAt)
+			: await readResumePosition(currentResumeTarget?.key);
+	lastLoadStartAt = resumeAt;
 	try {
 		await setProperty('start', resumeAt != null ? String(resumeAt) : 'none');
 	} catch (e) {
@@ -807,15 +898,36 @@ async function commitCurrentFile(url: string, title?: string): Promise<void> {
  * `loadfile … replace` also wipes mpv's other playlist entries (verified), so
  * this path cannot inherit a stale pre-open.
  */
-export async function loadVideo(url: string, title?: string): Promise<void> {
+export interface LoadVideoOptions {
+	/**
+	 * Start here (s) instead of the stored resume position. Applied through mpv's
+	 * `start` option before `loadfile`, like resume. Used by a room guest.
+	 */
+	startAt?: number | null;
+	/** Skip the playback interceptor (the caller IS the one driving playback). */
+	bypassInterceptor?: boolean;
+}
+
+/** Thrown by loadVideo() when the playback interceptor refused the load. */
+export class PlaybackBlockedError extends Error {
+	constructor() {
+		super('Playback is driven by the room host');
+		this.name = 'PlaybackBlockedError';
+	}
+}
+
+export async function loadVideo(url: string, title?: string, opts: LoadVideoOptions = {}): Promise<void> {
 	log.info('[player] loadVideo called:', { url, title, initialized, isMacOS, isWindows });
+
+	// The interceptor (room guest) has already told the user why.
+	if (!opts.bypassInterceptor && intercepted({ kind: 'load' })) throw new PlaybackBlockedError();
 
 	if (!initialized) {
 		log.info('[player] Not initialized, calling initPlayer...');
 		await initPlayer();
 	}
 
-	await prepareForNextFile(url);
+	await prepareForNextFile(url, opts.startAt);
 
 	log.info('[player] Sending loadfile command...');
 	try {
@@ -946,6 +1058,16 @@ export function showMpvOverlay(): void {
 }
 
 /**
+ * Whether the video surface is on screen (false while the user is on another
+ * page: hideMpvOverlay() paused it). A room guest uses it to not un-pause audio
+ * behind the user's back while the player is hidden.
+ */
+export function isVideoSurfaceShown(): boolean {
+	if (!(isMacOS || isWindows)) return get(playerActive);
+	return mpvWindowAttached;
+}
+
+/**
  * Stop playback.
  */
 export async function stopVideo(): Promise<void> {
@@ -989,18 +1111,37 @@ export async function stopVideo(): Promise<void> {
 
 export async function togglePause(): Promise<void> {
 	if (!initialized) return;
+	if (intercepted({ kind: 'toggle_pause' })) return;
 	const current = await getProperty('pause', 'flag');
 	await setProperty('pause', current ? 'no' : 'yes');
 }
 
 export async function seek(seconds: number): Promise<void> {
 	if (!initialized) return;
+	if (intercepted({ kind: 'seek', posS: Math.max(0, (get(currentTime) ?? 0) + seconds) })) return;
 	await command('seek', [String(seconds), 'relative']);
 }
 
 export async function seekAbsolute(seconds: number): Promise<void> {
 	if (!initialized) return;
+	if (intercepted({ kind: 'seek', posS: Math.max(0, seconds) })) return;
 	await command('seek', [String(seconds), 'absolute']);
+}
+
+/**
+ * Frame-exact absolute seek that bypasses the interceptor. For the room sync
+ * (ROOMS.md §4.3: `absolute+exact`, so the result does not depend on each
+ * libmpv build's `hr-seek` default) and for the host applying a guest's request.
+ */
+export async function seekExact(seconds: number): Promise<void> {
+	if (!initialized) return;
+	await command('seek', [String(Math.max(0, seconds)), 'absolute+exact']);
+}
+
+/** Set the pause state directly, bypassing the interceptor. For room-service only. */
+export async function setPause(paused: boolean): Promise<void> {
+	if (!initialized) return;
+	await setProperty('pause', paused ? 'yes' : 'no');
 }
 
 export async function setVolume(val: number): Promise<void> {
@@ -1008,9 +1149,60 @@ export async function setVolume(val: number): Promise<void> {
 	await setProperty('volume', val);
 }
 
+/**
+ * The USER's speed (SpeedPanel, [ ], the Space-hold boost). Never intercepted:
+ * in a room it stays local, and the sync corrects whatever drift it causes.
+ * mpv actually runs at `val × syncFactor` (see setSyncFactor).
+ */
 export async function setSpeed(val: number): Promise<void> {
 	if (!initialized) return;
-	await setProperty('speed', val);
+	userSpeed = val;
+	await writeSpeed();
+}
+
+/** The user's speed, without the room's sync factor. */
+export function getUserSpeed(): number {
+	return userSpeed;
+}
+
+/**
+ * Room sync factor (ROOMS.md §4.3): mpv runs at `userSpeed × factor`, while the
+ * `speed` store keeps showing the user's speed (SpeedPanel compares its chips
+ * with it and would otherwise light none, and the button would read "1.03x").
+ * 1 outside a room, where everything behaves exactly as before.
+ */
+export async function setSyncFactor(factor: number): Promise<void> {
+	const f = Number.isFinite(factor) && factor > 0 ? factor : 1;
+	if (f === syncFactor) return;
+	syncFactor = f;
+	if (!initialized) return;
+	await writeSpeed();
+}
+
+export function getSyncFactor(): number {
+	return syncFactor;
+}
+
+async function writeSpeed(): Promise<void> {
+	const effective = userSpeed * syncFactor;
+	recentSpeedWrites.push({ effective, user: userSpeed });
+	if (recentSpeedWrites.length > 4) recentSpeedWrites.shift();
+	await setProperty('speed', effective);
+}
+
+/**
+ * Map an observed mpv `speed` back to the user's speed. Our own writes are
+ * recognised exactly (a late event for an older factor must not be divided by
+ * the NEW factor); anything else came from outside and is taken as the new user
+ * speed, divided by the current factor and rounded to 2 decimals.
+ */
+function observedSpeedToUser(observed: number): number {
+	for (let i = recentSpeedWrites.length - 1; i >= 0; i--) {
+		const w = recentSpeedWrites[i];
+		if (Math.abs(w.effective - observed) < 1e-6) return w.user;
+	}
+	userSpeed = Math.round((observed / syncFactor) * 100) / 100;
+	return userSpeed;
 }
 
 export async function setMute(muted: boolean): Promise<void> {
@@ -1544,7 +1736,7 @@ export async function cancelPreopen(): Promise<void> {
  * means the next episode starts the slow way, which is what happens today.
  */
 function maybePreopenNext(position: number | null): void {
-	if (!initialized || preopenInFlight || !get(playerActive)) return;
+	if (!initialized || preopenInFlight || followerMode || !get(playerActive)) return;
 
 	const items = get(playlist);
 	const index = get(playlistIndex);
@@ -1664,6 +1856,19 @@ let loadAccepted = false;
 function onLoadAccepted(): void {
 	loadAccepted = true;
 	void recordQueueState();
+	if (loadListener) {
+		const index = get(playlistIndex);
+		const event: LoadedItemEvent = {
+			item: get(playlist)[index] ?? null,
+			index,
+			startAt: lastLoadStartAt
+		};
+		try {
+			loadListener(event);
+		} catch (e) {
+			log.warn('[player] load listener threw:', e);
+		}
+	}
 }
 
 const navigation = new NavigationTracker();
@@ -1693,6 +1898,7 @@ let loadedIndex = 0;
 export async function playAt(target: number): Promise<boolean> {
 	const item = get(playlist)[target];
 	if (!item) return false;
+	if (intercepted({ kind: 'play_at', index: target })) return false;
 
 	if (!navigation.inFlight) loadedIndex = get(playlistIndex);
 	const token = navigation.begin(target);
@@ -1731,7 +1937,10 @@ export async function playAt(target: number): Promise<boolean> {
 		}
 		loadedIndex = target;
 		try {
-			await setProperty('pause', 'no');
+			// A room host holds the start until its guests are ready (ROOMS.md
+			// §3.3): the interceptor swallows the auto-play and room-service
+			// un-pauses at the scheduled instant instead.
+			if (!intercepted({ kind: 'autoplay' })) await setProperty('pause', 'no');
 		} catch (e) {
 			log.warn('[player] Could not start playback after loading:', e);
 			notify('error', get(t)['player.error.loadFailed'], {
@@ -1762,11 +1971,13 @@ export async function playAt(target: number): Promise<boolean> {
 }
 
 export async function playNext(): Promise<boolean> {
+	if (intercepted({ kind: 'next' })) return false;
 	const target = relativeTarget(navigation.baseIndex(get(playlistIndex)), 1, get(playlist).length);
 	return target === null ? false : playAt(target);
 }
 
 export async function playPrev(): Promise<boolean> {
+	if (intercepted({ kind: 'prev' })) return false;
 	const target = relativeTarget(navigation.baseIndex(get(playlistIndex)), -1, get(playlist).length);
 	return target === null ? false : playAt(target);
 }
