@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { getHistory, removeFromHistory, clearHistory, getFavorites, removeFavorite, parseSourceKey } from '$lib/services/db-service';
 	import { resolvePlayableUrl } from '$lib/services/prefetch-service';
-	import { loadVideo } from '$lib/services/player-service';
+	import { isPlaybackLocked, loadVideo } from '$lib/services/player-service';
 	import { currentPath } from '$lib/stores/mega';
 	import { playlist, playlistIndex } from '$lib/stores/player-ui';
 	import { log } from '$lib/log';
@@ -103,6 +103,8 @@
 	 * this page does not bump `play_count` -- same as before.
 	 */
 	async function playEntry(entry: PlayableEntry) {
+		// In a room as a guest: refuse BEFORE the queue is touched (toast included).
+		if (isPlaybackLocked()) return;
 		loadingPlay = entry.mega_path;
 		error = '';
 		try {

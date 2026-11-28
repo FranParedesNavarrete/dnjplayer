@@ -32,6 +32,11 @@ const PENDING_TIMEOUT: Duration = Duration::from_secs(60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_PLAYING: Duration = Duration::from_secs(1);
 const HEARTBEAT_PAUSED: Duration = Duration::from_secs(3);
+/// Min spacing between `State` broadcasts (the wire carries at most ~10/s).
+const STATE_MIN_GAP: Duration = Duration::from_millis(100);
+/// No publish from the frontend for this long: it is gone or frozen, so the
+/// heartbeat stops claiming the room is playing.
+const FRONTEND_STALE: Duration = Duration::from_secs(3);
 const KEEPALIVE: Duration = Duration::from_secs(3);
 const CONN_INFO_EVERY: Duration = Duration::from_secs(5);
 const BAD_SECRET_WINDOW: Duration = Duration::from_secs(60);
@@ -126,6 +131,50 @@ impl StateCore {
     }
 }
 
+/// Leading + trailing edge coalescer for `State` broadcasts.
+#[derive(Debug, Default)]
+struct Coalesce {
+    last_sent: Option<Instant>,
+    pending: Option<StateReason>,
+}
+
+impl Coalesce {
+    /// `Some(reason)` = broadcast now; `None` = held for [`Coalesce::flush`].
+    fn offer(&mut self, now: Instant, reason: StateReason) -> Option<StateReason> {
+        let reason = match self.pending.take() {
+            // A held seek/pause must not be downgraded to a tick by a later tick.
+            Some(old) if reason == StateReason::Tick => old,
+            _ => reason,
+        };
+        if self.last_sent.is_none_or(|t| now.duration_since(t) >= STATE_MIN_GAP) {
+            self.last_sent = Some(now);
+            Some(reason)
+        } else {
+            self.pending = Some(reason);
+            None
+        }
+    }
+
+    /// The held state, once the gap has elapsed.
+    fn flush(&mut self, now: Instant) -> Option<StateReason> {
+        self.pending?;
+        if self.last_sent.is_none_or(|t| now.duration_since(t) >= STATE_MIN_GAP) {
+            self.last_sent = Some(now);
+            return self.pending.take();
+        }
+        None
+    }
+
+    /// A broadcast that did not go through `offer` (heartbeat).
+    fn mark_sent(&mut self, now: Instant) {
+        self.last_sent = Some(now);
+    }
+
+    fn clear(&mut self) {
+        self.pending = None;
+    }
+}
+
 struct Host {
     clock: Clock,
     self_peer: String,
@@ -144,6 +193,9 @@ struct Host {
     last_load: Option<(u32, WireContent, i64)>,
     last_state: Option<StateCore>,
     last_state_sent: Instant,
+    coalesce: Coalesce,
+    /// When the frontend last published a state (not a heartbeat).
+    last_publish_at: Instant,
 }
 
 /// Spawn the host: the accept loop and the actor. Returns the command queue
@@ -173,6 +225,8 @@ pub fn spawn(
         last_load: None,
         last_state: None,
         last_state_sent: Instant::now(),
+        coalesce: Coalesce::default(),
+        last_publish_at: Instant::now(),
     };
     let accept = tokio::spawn(accept_loop(ep.clone(), Arc::new(secret), tx.clone()));
     let task = tokio::spawn(async move {
@@ -238,6 +292,8 @@ impl Host {
     async fn run(mut self, mut rx: mpsc::Receiver<HostCmd>) {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut flush = tokio::time::interval(STATE_MIN_GAP);
+        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 cmd = rx.recv() => {
@@ -249,6 +305,7 @@ impl Host {
                     }
                 }
                 _ = tick.tick() => self.on_tick(),
+                _ = flush.tick() => self.flush_state(),
             }
         }
         // Every handle dropped without a Leave: end the room anyway.
@@ -490,6 +547,10 @@ impl Host {
 
     fn publish(&mut self, s: HostStateIn) -> Result<(), String> {
         protocol::validate_rate(s.rate).map_err(|e| format!("bad_input: {e}"))?;
+        // A state computed for the previous item (the frontend lags the load).
+        if s.item_seq != self.item_seq || self.item_seq == 0 {
+            return Err("stale_item: that item is no longer the current one".into());
+        }
         if !s.anchor_pos_ms.is_finite() || !s.anchor_local_us.is_finite() {
             return Err("bad_input: non-finite time".into());
         }
@@ -502,11 +563,26 @@ impl Host {
             host_buffering: s.host_buffering,
         };
         self.last_state = Some(st);
+        self.last_publish_at = Instant::now();
+        if let Some(reason) = self.coalesce.offer(Instant::now(), s.reason) {
+            self.send_state(reason);
+        }
+        Ok(())
+    }
+
+    /// Broadcast the latest published state (the newest wins when coalescing).
+    fn send_state(&mut self, reason: StateReason) {
+        let Some(st) = self.last_state else { return };
         self.seq += 1;
-        let msg = self.state_wire(&st, st.anchor_us, s.reason);
+        let msg = self.state_wire(&st, st.anchor_us, reason);
         self.broadcast(msg);
         self.last_state_sent = Instant::now();
-        Ok(())
+    }
+
+    fn flush_state(&mut self) {
+        if let Some(reason) = self.coalesce.flush(Instant::now()) {
+            self.send_state(reason);
+        }
     }
 
     fn state_wire(&self, st: &StateCore, now: u64, reason: StateReason) -> Wire {
@@ -538,6 +614,7 @@ impl Host {
         self.last_load = Some((item_seq, content.clone(), start_ms));
         // The previous item's state must not be replayed or heartbeated.
         self.last_state = None;
+        self.coalesce.clear();
         self.broadcast(Wire::LoadItem {
             item_seq,
             content,
@@ -580,13 +657,25 @@ impl Host {
         }
 
         // State heartbeat, re-anchored.
-        if let Some(st) = self.last_state {
+        if let Some(mut st) = self.last_state {
+            // The frontend went quiet (frozen, or playing something we do not
+            // share): freeze the room's clock instead of re-anchoring a ghost.
+            if now.duration_since(self.last_publish_at) >= FRONTEND_STALE && !(st.paused && st.host_buffering) {
+                let (pos, _) = st.at(self.clock.now_us());
+                st.anchor_pos_ms = pos as f64;
+                st.anchor_us = self.clock.now_us();
+                st.paused = true;
+                st.host_buffering = true;
+                self.last_state = Some(st);
+                self.last_state_sent = now.checked_sub(HEARTBEAT_PAUSED).unwrap_or(now);
+            }
             let every = if st.paused { HEARTBEAT_PAUSED } else { HEARTBEAT_PLAYING };
             if now.duration_since(self.last_state_sent) >= every {
                 self.seq += 1;
                 let msg = self.state_wire(&st, self.clock.now_us(), StateReason::Tick);
                 self.broadcast(msg);
                 self.last_state_sent = now;
+                self.coalesce.mark_sent(now);
             }
         }
 
@@ -673,5 +762,64 @@ impl Host {
         for c in conns {
             c.close(CLOSE_NORMAL.into(), b"room ended");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_leading_then_trailing_latest_wins() {
+        let t0 = Instant::now();
+        let mut c = Coalesce::default();
+        assert_eq!(c.offer(t0, StateReason::Seek), Some(StateReason::Seek));
+        // A burst inside the gap is held, the last reason wins.
+        assert_eq!(c.offer(t0 + Duration::from_millis(10), StateReason::Seek), None);
+        assert_eq!(c.offer(t0 + Duration::from_millis(20), StateReason::Pause), None);
+        assert_eq!(c.flush(t0 + Duration::from_millis(50)), None);
+        assert_eq!(c.flush(t0 + Duration::from_millis(100)), Some(StateReason::Pause));
+        assert_eq!(c.flush(t0 + Duration::from_millis(300)), None);
+    }
+
+    #[test]
+    fn coalesce_tick_does_not_downgrade_held_reason() {
+        let t0 = Instant::now();
+        let mut c = Coalesce::default();
+        c.offer(t0, StateReason::Tick);
+        assert_eq!(c.offer(t0 + Duration::from_millis(5), StateReason::Seek), None);
+        assert_eq!(c.offer(t0 + Duration::from_millis(6), StateReason::Tick), None);
+        assert_eq!(c.flush(t0 + Duration::from_millis(120)), Some(StateReason::Seek));
+    }
+
+    #[test]
+    fn coalesce_wire_rate_bounded() {
+        let t0 = Instant::now();
+        let mut c = Coalesce::default();
+        let mut sent = 0;
+        // 3 publishes every 10 ms for 1 s, flushing every 10 ms.
+        for i in 0..100u64 {
+            let now = t0 + Duration::from_millis(i * 10);
+            for _ in 0..3 {
+                if c.offer(now, StateReason::Seek).is_some() {
+                    sent += 1;
+                }
+            }
+            if c.flush(now).is_some() {
+                sent += 1;
+            }
+        }
+        assert!(sent <= 11, "sent {sent}");
+        assert!(sent >= 9, "sent {sent}");
+    }
+
+    #[test]
+    fn coalesce_clear_drops_held_state() {
+        let t0 = Instant::now();
+        let mut c = Coalesce::default();
+        c.offer(t0, StateReason::Seek);
+        c.offer(t0 + Duration::from_millis(1), StateReason::Seek);
+        c.clear();
+        assert_eq!(c.flush(t0 + Duration::from_millis(500)), None);
     }
 }

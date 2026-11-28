@@ -29,7 +29,7 @@
 		type SavedRoot
 	} from '$lib/services/local-roots-service';
 	import { resolvePlayableUrl, clearPrefetchCache } from '$lib/services/prefetch-service';
-	import { loadVideo } from '$lib/services/player-service';
+	import { isPlaybackLocked, loadVideo } from '$lib/services/player-service';
 	import {
 		markWatched,
 		getWatchedPaths,
@@ -453,6 +453,8 @@
 		a.name.localeCompare(b.name, undefined, { numeric: true });
 
 	async function playVideo(entry: FsEntry) {
+		// In a room as a guest: refuse BEFORE the queue is touched (toast included).
+		if (isPlaybackLocked()) return;
 		error = '';
 		loadingPlay = entry.name;
 		try {
@@ -479,6 +481,8 @@
 	}
 
 	async function playSelected() {
+		// In a room as a guest: refuse BEFORE the queue is touched (toast included).
+		if (isPlaybackLocked()) return;
 		if (selectedPaths.size === 0) return;
 
 		loadingSelection = true;

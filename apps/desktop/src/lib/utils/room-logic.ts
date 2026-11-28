@@ -2,7 +2,15 @@
 // (those live in utils/sync.ts). No DOM, no Tauri, no stores: unit tested.
 // Spec: docs/internal/ROOMS.md §3.3, §3.4, §4.6; contract: ROOMS-CONTRACT.md.
 
-import type { GuestControl, GuestRequestIn, GuestState, MegaContent, MegaMatch, MatchStatus } from '$lib/types/room';
+import type {
+	GuestControl,
+	GuestRequestIn,
+	GuestState,
+	HostStateIn,
+	MegaContent,
+	MegaMatch,
+	MatchStatus
+} from '$lib/types/room';
 
 // ---------------------------------------------------------------------------
 // "The same file" (§3.4)
@@ -200,4 +208,101 @@ export function guestStateFor(i: GuestStateInput): GuestState {
 export const SEEK_JUMP_S = 1.5;
 export function isPositionJump(expected: number, observed: number, thresholdS = SEEK_JUMP_S): boolean {
 	return Math.abs(observed - expected) > thresholdS;
+}
+
+// ---------------------------------------------------------------------------
+// Host publishing
+// ---------------------------------------------------------------------------
+
+/** Min spacing between State publishes; the wire carries ~10/s at most. */
+export const PUBLISH_MIN_GAP_MS = 100;
+
+/** A held seek/pause/load must not be downgraded to a heartbeat by a later tick. */
+export function mergePublishReason(
+	held: HostStateIn['reason'] | null,
+	next: HostStateIn['reason']
+): HostStateIn['reason'] {
+	return held !== null && next === 'tick' ? held : next;
+}
+
+export interface PublishCoalescerDeps {
+	now: () => number;
+	setTimer: (fn: () => void, ms: number) => unknown;
+	clearTimer: (id: unknown) => void;
+	/** Builds and sends the state from the CURRENT player data. */
+	send: (reason: HostStateIn['reason']) => void;
+	minGapMs?: number;
+}
+
+/**
+ * Leading + trailing edge coalescer: the first request goes out at once, the
+ * rest inside the gap collapse into one trailing send (the latest wins, because
+ * `send` reads live state). Holding an arrow key therefore costs ~10 msgs/s.
+ */
+export function createPublishCoalescer(deps: PublishCoalescerDeps) {
+	const gap = deps.minGapMs ?? PUBLISH_MIN_GAP_MS;
+	let lastSent = -Infinity;
+	let held: HostStateIn['reason'] | null = null;
+	let timer: unknown = null;
+
+	const fire = (reason: HostStateIn['reason']) => {
+		lastSent = deps.now();
+		deps.send(reason);
+	};
+	const onTimer = () => {
+		timer = null;
+		const reason = held;
+		held = null;
+		if (reason !== null) fire(reason);
+	};
+	return {
+		request(reason: HostStateIn['reason']): void {
+			const merged = mergePublishReason(held, reason);
+			const wait = lastSent + gap - deps.now();
+			if (timer === null && wait <= 0) {
+				held = null;
+				fire(merged);
+				return;
+			}
+			held = merged;
+			if (timer === null) timer = deps.setTimer(onTimer, Math.max(0, wait));
+		},
+		/** Drop anything held (the item changed: a held state would be for the old one). */
+		cancel(): void {
+			held = null;
+			if (timer !== null) deps.clearTimer(timer);
+			timer = null;
+		}
+	};
+}
+
+/** A host state turned into a paused one at `nowUs` (same item, position where it was). */
+export function freezeState(s: HostStateIn, nowUs: number): HostStateIn {
+	const running = !s.paused && !s.hostBuffering;
+	const elapsedMs = Math.max(0, nowUs - s.anchorLocalUs) / 1000;
+	return {
+		...s,
+		anchorPosMs: Math.round(s.anchorPosMs + (running ? elapsedMs * s.rate : 0)),
+		anchorLocalUs: nowUs,
+		paused: true,
+		hostBuffering: false,
+		reason: 'pause'
+	};
+}
+
+/** A stream retry / re-resolve re-loads the SAME Mega file: that is not a new item. */
+export function isSameMegaItem(currentPath: string | null, next: { source: string; path: string }): boolean {
+	return currentPath !== null && next.source === 'mega' && next.path === currentPath;
+}
+
+/** `stale_item` is the host actor saying the state lost a race with a load: expected, not an error. */
+export function isStaleItemError(e: unknown): boolean {
+	const text = e instanceof Error ? e.message : String(e);
+	return text.startsWith('stale_item');
+}
+
+/** The speed to put back when leaving a room, or null when nothing changed. */
+export function speedToRestore(before: number | null, current: number): number | null {
+	if (before === null || !Number.isFinite(before) || before <= 0) return null;
+	return Math.abs(before - current) > 1e-6 ? before : null;
 }

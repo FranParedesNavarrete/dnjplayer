@@ -372,6 +372,17 @@ export function setLoadListener(fn: ((event: LoadedItemEvent) => void) | null): 
 	loadListener = fn;
 }
 
+/**
+ * True when a room forbids starting something else right now (guest). Entry
+ * points that build a queue (browsers, history) call this BEFORE touching
+ * `playlist`: the interceptor raises the "leave the room to play" toast itself,
+ * and a refused load must not leave the clicked file in the queue, where a
+ * later stream retry would open it inside the room.
+ */
+export function isPlaybackLocked(): boolean {
+	return intercepted({ kind: 'load' });
+}
+
 function intercepted(action: PlaybackAction): boolean {
 	if (!interceptor) return false;
 	try {
@@ -678,6 +689,9 @@ async function doInitPlayer(): Promise<void> {
 	attachPauseWatcher();
 }
 
+/** The queue entry mpv last accepted (what a stream retry must re-resolve). */
+let loadedItem: PlaylistItem | null = null;
+
 /** Remote path of the item we already retried once; cleared on a successful load. */
 let retriedItemPath: string | null = null;
 
@@ -747,8 +761,9 @@ function reportLoadFailure(detail: string): void {
  * `file-loaded`, so a genuinely broken file cannot loop.
  */
 function retryWithFreshUrl(): boolean {
-	const items = get(playlist);
-	const item = items[get(playlistIndex)];
+	// The item mpv really accepted, not playlist[playlistIndex]: in a room the
+	// queue can name something mpv never opened.
+	const item = loadedItem;
 	// Local files have no URL to refresh: their path IS the URL.
 	if (!item || item.source !== 'mega') return false;
 	if (retriedItemPath === item.path) return false;
@@ -1855,6 +1870,7 @@ let loadAccepted = false;
  */
 function onLoadAccepted(): void {
 	loadAccepted = true;
+	loadedItem = get(playlist)[get(playlistIndex)] ?? null;
 	void recordQueueState();
 	if (loadListener) {
 		const index = get(playlistIndex);

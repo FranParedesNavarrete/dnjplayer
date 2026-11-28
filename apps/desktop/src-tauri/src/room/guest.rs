@@ -211,10 +211,17 @@ impl Guest {
             GuestCmd::Link(LinkEvent::Gone(reason)) => {
                 log::info!("[room] lost the host ({})", reason.as_str());
                 Flow::End(match reason {
-                    GoneReason::Protocol | GoneReason::Flood => {
+                    GoneReason::Protocol => {
                         (self.sink)(RoomEvent::Error {
                             code: "protocol".into(),
                             detail: "the host sent something this version does not understand".into(),
+                        });
+                        EndedReason::Error
+                    }
+                    GoneReason::Flood => {
+                        (self.sink)(RoomEvent::Error {
+                            code: "flood".into(),
+                            detail: "the host sent far too many messages and the link was dropped".into(),
                         });
                         EndedReason::Error
                     }

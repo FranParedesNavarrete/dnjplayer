@@ -4,10 +4,16 @@ import {
 	bestCalibration,
 	calibrationOffsetMs,
 	contentKey,
+	createPublishCoalescer,
 	decideMatch,
 	extensionOf,
 	guestRequestAllowed,
+	freezeState,
 	guestStateFor,
+	isSameMegaItem,
+	isStaleItemError,
+	mergePublishReason,
+	speedToRestore,
 	isPositionJump,
 	megaContentFrom,
 	normalizeName,
@@ -17,7 +23,7 @@ import {
 	type GateReport,
 	type GuestStateInput
 } from './room-logic';
-import type { MegaMatch } from '$lib/types/room';
+import type { HostStateIn, MegaMatch } from '$lib/types/room';
 
 const NFD_E = 'e\u0301'; // "é" as two code points
 
@@ -163,5 +169,135 @@ describe('isPositionJump', () => {
 		expect(isPositionJump(100, 101.4)).toBe(false);
 		expect(isPositionJump(100, 101.6)).toBe(true);
 		expect(isPositionJump(100, 90)).toBe(true);
+	});
+});
+
+describe('createPublishCoalescer', () => {
+	function harness() {
+		let t = 0;
+		const timers: { at: number; fn: () => void; id: number }[] = [];
+		let nextId = 1;
+		const sent: { at: number; reason: string }[] = [];
+		const c = createPublishCoalescer({
+			now: () => t,
+			setTimer: (fn, ms) => {
+				const id = nextId++;
+				timers.push({ at: t + ms, fn, id });
+				return id;
+			},
+			clearTimer: (id) => {
+				const i = timers.findIndex((x) => x.id === id);
+				if (i >= 0) timers.splice(i, 1);
+			},
+			send: (reason) => sent.push({ at: t, reason })
+		});
+		const advance = (to: number) => {
+			for (;;) {
+				const due = timers.filter((x) => x.at <= to).sort((a, b) => a.at - b.at)[0];
+				if (!due) break;
+				timers.splice(timers.indexOf(due), 1);
+				t = due.at;
+				due.fn();
+			}
+			t = to;
+		};
+		return { c, sent, advance, now: () => t };
+	}
+
+	it('first request leads, a burst collapses into one trailing send', () => {
+		const h = harness();
+		h.c.request('seek');
+		h.advance(10);
+		h.c.request('seek');
+		h.advance(20);
+		h.c.request('pause');
+		expect(h.sent).toEqual([{ at: 0, reason: 'seek' }]);
+		h.advance(100);
+		expect(h.sent).toEqual([
+			{ at: 0, reason: 'seek' },
+			{ at: 100, reason: 'pause' }
+		]);
+	});
+
+	it('a held seek survives a later tick', () => {
+		const h = harness();
+		h.c.request('tick');
+		h.advance(5);
+		h.c.request('seek');
+		h.advance(6);
+		h.c.request('tick');
+		h.advance(200);
+		expect(h.sent.map((s) => s.reason)).toEqual(['tick', 'seek']);
+	});
+
+	it('never exceeds ~10 sends per second under a 3-per-10ms burst', () => {
+		const h = harness();
+		for (let ms = 0; ms < 1000; ms += 10) {
+			h.advance(ms);
+			h.c.request('seek');
+			h.c.request('seek');
+			h.c.request('tick');
+		}
+		h.advance(1200);
+		expect(h.sent.filter((s) => s.at < 1000).length).toBeLessThanOrEqual(11);
+		expect(h.sent.length).toBeGreaterThanOrEqual(10);
+	});
+
+	it('cancel drops the held state', () => {
+		const h = harness();
+		h.c.request('seek');
+		h.advance(1);
+		h.c.request('seek');
+		h.c.cancel();
+		h.advance(500);
+		expect(h.sent).toHaveLength(1);
+		h.c.request('play');
+		expect(h.sent).toHaveLength(2);
+	});
+
+	it('mergePublishReason keeps the significant reason over a tick', () => {
+		expect(mergePublishReason('seek', 'tick')).toBe('seek');
+		expect(mergePublishReason('seek', 'pause')).toBe('pause');
+		expect(mergePublishReason(null, 'tick')).toBe('tick');
+	});
+});
+
+describe('freezeState', () => {
+	const base: HostStateIn = {
+		itemSeq: 3,
+		anchorPosMs: 10_000,
+		anchorLocalUs: 1_000_000,
+		rate: 2,
+		paused: false,
+		hostBuffering: false,
+		reason: 'tick'
+	};
+	it('advances a playing state to now and pauses it on the same item', () => {
+		const f = freezeState(base, 2_000_000);
+		expect(f).toMatchObject({ itemSeq: 3, anchorPosMs: 12_000, anchorLocalUs: 2_000_000, paused: true, reason: 'pause' });
+	});
+	it('does not move a paused or buffering state', () => {
+		expect(freezeState({ ...base, paused: true }, 5_000_000).anchorPosMs).toBe(10_000);
+		expect(freezeState({ ...base, hostBuffering: true }, 5_000_000).anchorPosMs).toBe(10_000);
+	});
+});
+
+describe('isSameMegaItem / isStaleItemError / speedToRestore', () => {
+	it('same Mega path is a retry, anything else is a new item', () => {
+		expect(isSameMegaItem('/a/b.mkv', { source: 'mega', path: '/a/b.mkv' })).toBe(true);
+		expect(isSameMegaItem('/a/b.mkv', { source: 'mega', path: '/a/c.mkv' })).toBe(false);
+		expect(isSameMegaItem('/a/b.mkv', { source: 'local', path: '/a/b.mkv' })).toBe(false);
+		expect(isSameMegaItem(null, { source: 'mega', path: '/a/b.mkv' })).toBe(false);
+	});
+	it('recognises the stale_item error from Rust', () => {
+		expect(isStaleItemError('stale_item: that item is no longer the current one')).toBe(true);
+		expect(isStaleItemError(new Error('stale_item: x'))).toBe(true);
+		expect(isStaleItemError('not_in_room: x')).toBe(false);
+	});
+	it('restores the pre-join speed only when it changed', () => {
+		expect(speedToRestore(1, 1.5)).toBe(1);
+		expect(speedToRestore(1.25, 1.25)).toBeNull();
+		expect(speedToRestore(null, 2)).toBeNull();
+		expect(speedToRestore(0, 2)).toBeNull();
 	});
 });

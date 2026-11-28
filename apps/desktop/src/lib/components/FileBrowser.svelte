@@ -14,7 +14,7 @@
 		prefetchAround,
 		clearPrefetchCache
 	} from '$lib/services/prefetch-service';
-	import { loadVideo } from '$lib/services/player-service';
+	import { isPlaybackLocked, loadVideo } from '$lib/services/player-service';
 	import { markWatched, getWatchedPaths, getFavoritePaths, setFavorite, toDbKey } from '$lib/services/db-service';
 	import { log } from '$lib/log';
 	import { currentPath, entries, isLoading, megaError } from '$lib/stores/mega';
@@ -346,6 +346,8 @@
 	let loadingStep = $state('');
 
 	async function playVideo(entry: MegaEntry) {
+		// In a room as a guest: refuse BEFORE the queue is touched (toast included).
+		if (isPlaybackLocked()) return;
 		error = '';
 		loadingPlay = entry.name;
 		try {
@@ -379,6 +381,8 @@
 	}
 
 	async function playSelected() {
+		// In a room as a guest: refuse BEFORE the queue is touched (toast included).
+		if (isPlaybackLocked()) return;
 		if (selectedPaths.size === 0) return;
 
 		loadingSelection = true;

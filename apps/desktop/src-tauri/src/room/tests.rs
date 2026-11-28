@@ -277,6 +277,54 @@ async fn late_join_replays_and_host_leave_ends_guest() {
     guest.leave().await.unwrap();
 }
 
+fn playing_state(seq: u32, pos_ms: f64) -> HostStateIn {
+    HostStateIn {
+        item_seq: seq,
+        anchor_pos_ms: pos_ms,
+        anchor_local_us: clock::now_us() as f64,
+        rate: 1.0,
+        paused: false,
+        host_buffering: false,
+        reason: StateReason::Play,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_item_state_is_rejected() {
+    let host = host_mgr();
+    let (hsink, _hrx) = sink();
+    host.create("Fran".into(), hsink).await.unwrap();
+    // Nothing loaded yet: no item can be current.
+    assert!(host.publish_state(playing_state(1, 0.0)).await.unwrap_err().starts_with("stale_item"));
+    let seq1 = host.load_item(content(), 0.0, None).await.unwrap();
+    host.publish_state(playing_state(seq1, 0.0)).await.unwrap();
+    let seq2 = host.load_item(content(), 0.0, None).await.unwrap();
+    // The old item's seq with the new file's position is exactly the bug.
+    assert!(host.publish_state(playing_state(seq1, 5_000.0)).await.unwrap_err().starts_with("stale_item"));
+    host.publish_state(playing_state(seq2, 5_000.0)).await.unwrap();
+    host.leave().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_frontend_freezes_the_heartbeat() {
+    let host = host_mgr();
+    let (hsink, mut hrx) = sink();
+    host.create("Fran".into(), hsink).await.unwrap();
+    let seq = host.load_item(content(), 0.0, None).await.unwrap();
+    host.publish_state(playing_state(seq, 1_000.0)).await.unwrap();
+    let guest = guest_mgr();
+    let (_peer, mut grx) = join_and_approve(&host, &mut hrx, &guest, "Ana").await;
+    // No more publishes: after ~3 s the heartbeat must say paused + buffering.
+    let frozen = wait_for(&mut grx, "frozen state", |e| {
+        matches!(e, RoomEvent::HostState { paused: true, host_buffering: true, .. })
+    })
+    .await;
+    let RoomEvent::HostState { anchor_pos_ms, .. } = frozen else { unreachable!() };
+    assert!(anchor_pos_ms >= 1_000, "position kept, not rewound");
+    host.leave().await.unwrap();
+    guest.leave().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guest_leave_reject_and_bad_secret() {
     let host = host_mgr();

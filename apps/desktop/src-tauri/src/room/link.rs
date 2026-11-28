@@ -21,9 +21,12 @@ use super::protocol::{read_msg, write_msg, ProtocolError, Wire};
 
 /// Silence after which the other side is considered gone (§3.3).
 pub const SILENCE: Duration = Duration::from_secs(10);
-/// Max control messages per second from one peer before the link is dropped
-/// (spec §6.1 says 20/s nominal; this leaves headroom for bursts).
+/// Control messages per second from one peer above which the excess is
+/// dropped (spec §6.1 says 20/s nominal; this leaves headroom for bursts).
 const FLOOD_PER_SEC: u32 = 60;
+/// Messages per second at which the peer is considered abusive and the link is
+/// dropped (10x the soft cap: only a broken or hostile peer gets there).
+const FLOOD_HARD_PER_SEC: u32 = 600;
 pub const OUT_QUEUE: usize = 256;
 
 #[derive(Debug)]
@@ -89,12 +92,47 @@ pub async fn run_writer(mut send: SendStream, mut rx: mpsc::Receiver<Wire>, keep
 
 /// `tx` is weak so the reader never keeps the writer alive: dropping the last
 /// strong sender must finish the stream even while the reader still waits.
+#[derive(Debug, PartialEq, Eq)]
+enum Rate {
+    Ok,
+    /// Over the soft cap: drop this message (`first` = first drop of the window, for logging).
+    Drop { first: bool },
+    Disconnect,
+}
+
+/// Fixed one-second window counter.
+#[derive(Debug)]
+struct RateWindow {
+    start: Instant,
+    count: u32,
+}
+
+impl RateWindow {
+    fn new(now: Instant) -> Self {
+        Self { start: now, count: 0 }
+    }
+
+    fn hit(&mut self, now: Instant) -> Rate {
+        if now.duration_since(self.start) >= Duration::from_secs(1) {
+            self.start = now;
+            self.count = 0;
+        }
+        self.count += 1;
+        if self.count > FLOOD_HARD_PER_SEC {
+            Rate::Disconnect
+        } else if self.count > FLOOD_PER_SEC {
+            Rate::Drop { first: self.count == FLOOD_PER_SEC + 1 }
+        } else {
+            Rate::Ok
+        }
+    }
+}
+
 pub async fn run_reader<F>(mut recv: RecvStream, tx: mpsc::WeakSender<Wire>, clock: Clock, mut on_event: F)
 where
     F: FnMut(LinkEvent) + Send,
 {
-    let mut window_start = Instant::now();
-    let mut in_window: u32 = 0;
+    let mut window = RateWindow::new(Instant::now());
     loop {
         let msg = match tokio::time::timeout(SILENCE, read_msg(&mut recv)).await {
             Err(_) => return on_event(LinkEvent::Gone(GoneReason::Timeout)),
@@ -108,14 +146,18 @@ where
         };
         let rx_us = clock.now_us();
 
-        if window_start.elapsed() >= Duration::from_secs(1) {
-            window_start = Instant::now();
-            in_window = 0;
-        }
-        in_window += 1;
-        if in_window > FLOOD_PER_SEC {
-            log::warn!("[room] peer exceeded {FLOOD_PER_SEC} msgs/s, dropping the link");
-            return on_event(LinkEvent::Gone(GoneReason::Flood));
+        match window.hit(Instant::now()) {
+            Rate::Ok => {}
+            Rate::Drop { first } => {
+                if first {
+                    log::warn!("[room] peer exceeded {FLOOD_PER_SEC} msgs/s, dropping the excess");
+                }
+                continue;
+            }
+            Rate::Disconnect => {
+                log::warn!("[room] peer exceeded {FLOOD_HARD_PER_SEC} msgs/s, dropping the link");
+                return on_event(LinkEvent::Gone(GoneReason::Flood));
+            }
         }
 
         match msg {
@@ -127,5 +169,42 @@ where
             Wire::Unknown => log::debug!("[room] ignoring an unknown message (newer minor version?)"),
             m => on_event(LinkEvent::Msg(m, rx_us)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excess_is_dropped_not_disconnected() {
+        let t0 = Instant::now();
+        let mut w = RateWindow::new(t0);
+        for _ in 0..FLOOD_PER_SEC {
+            assert_eq!(w.hit(t0), Rate::Ok);
+        }
+        assert_eq!(w.hit(t0), Rate::Drop { first: true });
+        assert_eq!(w.hit(t0), Rate::Drop { first: false });
+    }
+
+    #[test]
+    fn window_resets_after_a_second() {
+        let t0 = Instant::now();
+        let mut w = RateWindow::new(t0);
+        for _ in 0..(FLOOD_PER_SEC + 5) {
+            w.hit(t0);
+        }
+        assert_eq!(w.hit(t0 + Duration::from_millis(1000)), Rate::Ok);
+    }
+
+    #[test]
+    fn only_an_abusive_peer_is_disconnected() {
+        let t0 = Instant::now();
+        let mut w = RateWindow::new(t0);
+        let mut last = Rate::Ok;
+        for _ in 0..=FLOOD_HARD_PER_SEC {
+            last = w.hit(t0);
+        }
+        assert_eq!(last, Rate::Disconnect);
     }
 }

@@ -60,7 +60,6 @@ import {
 	setPlaybackInterceptor,
 	setSpeed,
 	setSyncFactor,
-	togglePause,
 	type LoadedItemEvent,
 	type PlaybackAction
 } from '$lib/services/player-service';
@@ -98,6 +97,11 @@ import {
 import {
 	MEGA_OPEN_COST_S,
 	PLAY_LEAD_MS,
+	createPublishCoalescer,
+	freezeState,
+	isSameMegaItem,
+	isStaleItemError,
+	speedToRestore,
 	bestCalibration,
 	calibrationOffsetMs,
 	contentKey,
@@ -453,6 +457,11 @@ function teardown(): void {
 	setLoadListener(null);
 	setFollowerMode(false);
 	void setSyncFactor(1);
+	if (role === 'guest') {
+		const back = speedToRestore(speedBeforeJoin, getUserSpeed());
+		if (back !== null) void setSpeed(back).catch(() => {});
+	}
+	speedBeforeJoin = null;
 	role = 'none';
 	lastObs = null;
 	clockCalibrated = false;
@@ -567,6 +576,10 @@ function handleEvent(ev: RoomEvent): void {
 
 /** itemSeq of the Mega item the room is on; null = nothing broadcast (none yet, or a local file). */
 let hostItemSeq: number | null = null;
+/** Mega path of the announced item (a re-load of the same path is not a new item). */
+let hostItemPath: string | null = null;
+/** The last state we sent, to freeze it when the host leaves Mega content. */
+let lastPublished: HostStateIn | null = null;
 /** Bumped per host load, so a slow mega_file_info for an old item is dropped. */
 let hostLoadToken = 0;
 
@@ -593,6 +606,10 @@ let crawlSample: { pos: number; at: number } | null = null;
 
 function resetHostState(): void {
 	hostItemSeq = null;
+	hostItemPath = null;
+	lastPublished = null;
+	hostLastPos = null;
+	publishCoalescer.cancel();
 	hostLoadToken++;
 	gate = null;
 	reports.clear();
@@ -664,9 +681,31 @@ function startHost(): void {
 /** player-service load listener: every item mpv accepts, whatever the route. */
 function hostOnItemLoaded(e: LoadedItemEvent): void {
 	if (role !== 'host' || !e.item) return;
+	// A stream retry / re-resolve re-opens the file the room is already on:
+	// guests keep theirs, only the state follows.
+	if (hostItemSeq !== null && isSameMegaItem(hostItemPath, e.item)) {
+		publishState('tick');
+		return;
+	}
+	// Nothing may publish until the new item has its seq: the old seq with the
+	// new file's position would make guests seek the previous episode.
+	publishCoalescer.cancel();
+	const previousSeq = hostItemSeq;
+	hostItemSeq = null;
+	hostLastPos = null;
 	if (e.item.source !== 'mega') {
+		// Rust keeps heartbeating the last state: hand it a final paused one, or
+		// guests (and late joiners) stay synced to a ghost of the old episode.
+		if (previousSeq !== null && lastPublished && lastPublished.itemSeq === previousSeq) {
+			const frozen = freezeState(lastPublished, roomNowUs());
+			lastPublished = frozen;
+			invoke('room_publish_state', { state: frozen }).catch((err) => {
+				if (!isStaleItemError(err)) log.debug('[room] final paused state failed:', errText(err));
+			});
+		}
+		hostItemPath = null;
+		lastPublished = null;
 		hostLoadToken++;
-		hostItemSeq = null;
 		gate = null;
 		notify('info', msg('room.toast.megaOnly', 'Rooms only share Mega videos: this local file plays only for you.'), {
 			durationMs: 6000
@@ -702,6 +741,7 @@ async function hostAnnounce(item: PlaylistItem, startS: number, gated: boolean):
 		});
 		if (token !== hostLoadToken || mySession !== session) return;
 		hostItemSeq = seq;
+		hostItemPath = item.path;
 		if (gated && gate) {
 			gate.itemSeq = seq;
 			gate.openedAt = performance.now();
@@ -714,6 +754,7 @@ async function hostAnnounce(item: PlaylistItem, startS: number, gated: boolean):
 		if (token !== hostLoadToken || mySession !== session) return;
 		log.warn('[room] Could not announce the item:', errText(e));
 		hostItemSeq = null;
+		hostItemPath = null;
 		const wanted = gate?.wantPlay ?? false;
 		gate = null;
 		notify('error', msg('room.toast.announceFailed', 'Could not share this video with the room.'), {
@@ -784,7 +825,20 @@ function hostStartPlay(): void {
 	}, atPerf - performance.now());
 }
 
+/** At most one State per 100 ms, trailing edge, always the latest (the wire cap is 60 msgs/s). */
+const publishCoalescer = createPublishCoalescer({
+	now: () => performance.now(),
+	setTimer: (fn, ms) => setTimeout(fn, ms),
+	clearTimer: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
+	send: (reason) => sendHostState(reason)
+});
+
 function publishState(reason: HostStateIn['reason']): void {
+	if (role !== 'host' || hostItemSeq === null) return;
+	publishCoalescer.request(reason);
+}
+
+function sendHostState(reason: HostStateIn['reason']): void {
 	if (role !== 'host' || hostItemSeq === null || !clockCalibrated) return;
 	const now = performance.now();
 	if (now < publishSuppressedUntil && reason !== 'play') return;
@@ -801,7 +855,11 @@ function publishState(reason: HostStateIn['reason']): void {
 		hostBuffering: get(isLoading) || get(isBuffering) || hostCrawling,
 		reason
 	};
-	invoke('room_publish_state', { state }).catch((e) => log.debug('[room] publish failed:', errText(e)));
+	lastPublished = state;
+	invoke('room_publish_state', { state }).catch((e) => {
+		// The item changed under us: the new item's own state follows.
+		if (!isStaleItemError(e)) log.debug('[room] publish failed:', errText(e));
+	});
 }
 
 /** A `time-pos` that jumps away from the extrapolation is a seek (covers seeks with no `seeking` edge). */
@@ -919,7 +977,7 @@ function hostOnRequest(ev: Extract<RoomEvent, { type: 'guestRequest' }>): void {
 	}
 	switch (ev.kind) {
 		case 'toggle_pause':
-			void togglePause();
+			hostApplyTogglePause();
 			break;
 		case 'seek':
 			if (typeof ev.posMs === 'number') void seekAbsolute(ev.posMs / 1000);
@@ -931,6 +989,17 @@ function hostOnRequest(ev: Extract<RoomEvent, { type: 'guestRequest' }>): void {
 			void playPrev();
 			break;
 	}
+}
+
+/**
+ * A guest's pause/resume. NOT togglePause(): the host interceptor reads that as
+ * the host pressing play ("continue without the stalled guest", or "start once
+ * ready"), which a guest must not trigger.
+ */
+function hostApplyTogglePause(): void {
+	if (gate) return; // the room starts by itself once everyone is ready
+	if (roomWaiting && get(isPaused)) return; // paused for a stalled guest: the room resumes by itself
+	void setPause(!get(isPaused)).catch(() => {});
 }
 
 function hostMembersChanged(): void {
@@ -985,6 +1054,8 @@ let pendingLanding: { cached: boolean; at: number } | null = null;
 let lastDriftMs = 0;
 let stalledSince: number | null = null;
 let joinWaitTimer = false;
+/** The guest's own speed before joining; restored when the room ends for it. */
+let speedBeforeJoin: number | null = null;
 
 function resetGuestState(): void {
 	guestItem = null;
@@ -1003,6 +1074,8 @@ function resetGuestState(): void {
 }
 
 function startGuest(): void {
+	// The room's speed is applied as ours (§4.5); leaving gives ours back.
+	speedBeforeJoin = getUserSpeed();
 	watchLocalPosition();
 	setFollowerMode(true);
 	setPlaybackInterceptor(guestInterceptor);
