@@ -890,6 +890,11 @@ async function attachMpvWindow(): Promise<void> {
 			log.warn(`[player] attach attempt ${attempt}/${MAX_ATTEMPTS} failed:`, e);
 			if (attempt === MAX_ATTEMPTS) {
 				log.error('[player] Could not attach mpv window after all attempts');
+				// Persistent error, collapsed if it repeats: without the surface the
+				// user just sees a black or missing picture and no explanation.
+				notify('error', get(t)['player.error.attachFailed'], {
+					detail: e instanceof Error ? e.message : String(e)
+				});
 			}
 		}
 	}
@@ -1179,6 +1184,9 @@ export async function setAudioTrack(id: number | 'no'): Promise<void> {
 		log.info('[player] setAudioTrack requested', id, '-> mpv reports', get(currentAid));
 	} catch (e) {
 		log.warn('[player] Failed to set audio track:', e);
+		notify('error', get(t)['player.error.audioTrackFailed'], {
+			detail: e instanceof Error ? e.message : String(e)
+		});
 	}
 }
 
@@ -1192,6 +1200,9 @@ export async function setSubtitleTrack(id: number | 'no'): Promise<void> {
 		log.info('[player] setSubtitleTrack requested', id, '-> mpv reports', get(currentSid));
 	} catch (e) {
 		log.warn('[player] Failed to set subtitle track:', e);
+		notify('error', get(t)['player.error.subtitleTrackFailed'], {
+			detail: e instanceof Error ? e.message : String(e)
+		});
 	}
 }
 
@@ -1255,6 +1266,9 @@ export async function addExternalSubtitle(path: string): Promise<void> {
 		await refreshSelectedTracks();
 	} catch (e) {
 		log.warn('[player] Failed to add external subtitle:', e);
+		notify('error', get(t)['player.error.subtitleAddFailed'], {
+			detail: `${path}: ${e instanceof Error ? e.message : String(e)}`
+		});
 	}
 }
 
@@ -1397,6 +1411,9 @@ export async function loadShaderPreset(mode: ShaderMode, variant: ShaderVariant,
 		}
 	} catch (e) {
 		log.warn('[player] Failed to load shaders:', e);
+		notify('error', get(t)['player.error.shaderFailed'], {
+			detail: e instanceof Error ? e.message : String(e)
+		});
 	}
 }
 
@@ -1645,25 +1662,46 @@ async function advanceToPreopened(index: number, item: PlaylistItem): Promise<bo
 
 let autoAdvancing = false;
 
-export async function playNext(): Promise<boolean> {
+/**
+ * Move the player to queue item `target`. The single path behind next, previous
+ * and "play this one" in the queue page.
+ *
+ * `playlistIndex` is committed only once there is something to load: the URL is
+ * resolved FIRST (that is the step that fails when MEGAcmd is down), and if the
+ * load itself throws the previous index is restored. Setting it up front used
+ * to leave the queue pointing at an item mpv never opened, so the highlighted
+ * row, the next/previous buttons and `retryWithFreshUrl` (which reloads the
+ * item at `playlistIndex`) all disagreed with what was actually playing.
+ *
+ * Returns true on success. On failure the user has already been told, so
+ * callers only need to skip their own follow-up (e.g. navigating to /player).
+ */
+export async function playAt(target: number): Promise<boolean> {
 	const items = get(playlist);
-	const idx = get(playlistIndex);
-	if (idx >= items.length - 1) return false;
+	const item = items[target];
+	if (!item) return false;
 
-	const nextIdx = idx + 1;
-	const item = items[nextIdx];
-	playlistIndex.set(nextIdx);
-
+	const previous = get(playlistIndex);
 	try {
-		// Warm path first: if this item is the one mpv has already opened, moving to
-		// it is effectively instant (0.01 s measured) instead of a cold three-round-
-		// trip open. Falls through to the cold path on any doubt.
-		if (!(await advanceToPreopened(nextIdx, item))) {
-			const url = await resolvePlayableUrl(item);
-			await loadVideo(url, item.name);
+		const url = await resolvePlayableUrl(item);
+		// loadVideo() derives the resume key from `playlistIndex`, so it has to be
+		// in place before the load starts (see currentResumeKey).
+		playlistIndex.set(target);
+		try {
+			// Warm path first: if this item is the one mpv has already opened,
+			// moving to it is effectively instant (0.01 s measured) instead of a
+			// cold three-round-trip open. Falls through to the cold path on any doubt.
+			if (!(await advanceToPreopened(target, item))) {
+				await loadVideo(url, item.name);
+			}
+			await setProperty('pause', 'no');
+		} catch (e) {
+			// mpv kept playing whatever it had: put the queue back in step with it.
+			playlistIndex.set(previous);
+			currentResumeTarget = currentResumeKey();
+			throw e;
 		}
-		await setProperty('pause', 'no');
-		prefetchAround(nextIdx);
+		prefetchAround(target);
 		// Must go through toDbKey: a bare path is read back as a Mega path, which
 		// would hide the "watched" badge for local files and make the history row
 		// try to resolve a WebDAV URL for a local path.
@@ -1672,33 +1710,25 @@ export async function playNext(): Promise<boolean> {
 		);
 		return true;
 	} catch (e) {
-		log.error('[player] playNext failed:', e);
+		log.error(`[player] playAt(${target}) failed:`, e);
+		notify('error', get(t)['player.error.loadFailed'], {
+			detail: `${item.name}: ${e instanceof Error ? e.message : String(e)}`,
+			persistent: true
+		});
 		return false;
 	}
 }
 
+export async function playNext(): Promise<boolean> {
+	const idx = get(playlistIndex);
+	if (idx >= get(playlist).length - 1) return false;
+	return playAt(idx + 1);
+}
+
 export async function playPrev(): Promise<boolean> {
-	const items = get(playlist);
 	const idx = get(playlistIndex);
 	if (idx <= 0) return false;
-
-	const prevIdx = idx - 1;
-	const item = items[prevIdx];
-	playlistIndex.set(prevIdx);
-
-	try {
-		const url = await resolvePlayableUrl(item);
-		await loadVideo(url, item.name);
-		await setProperty('pause', 'no');
-		prefetchAround(prevIdx);
-		markWatched(toDbKey(item.source, item.path), item.name).catch((e) =>
-			log.warn('[player] Failed to mark watched:', e)
-		);
-		return true;
-	} catch (e) {
-		log.error('[player] playPrev failed:', e);
-		return false;
-	}
+	return playAt(idx - 1);
 }
 
 /** Advance to the next item once, guarded against re-entry. */

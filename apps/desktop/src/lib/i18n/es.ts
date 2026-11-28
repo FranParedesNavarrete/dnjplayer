@@ -106,6 +106,14 @@ export const es: Record<string, string> = {
 	'player.error.loadFailed': 'No se ha podido reproducir el vídeo',
 	'player.error.detail': 'Detalles',
 	'player.error.streamExpired': 'El enlace ha caducado; reconectando…',
+	'player.error.attachFailed': 'No se ha podido acoplar la superficie de vídeo a la ventana. Puede que no se vea la imagen; cierra y vuelve a abrir el vídeo.',
+	'player.error.subtitleAddFailed': 'No se ha podido cargar el archivo de subtítulos',
+	'player.error.shaderFailed': 'No se han podido aplicar los shaders de Anime4K',
+	'player.error.audioTrackFailed': 'No se ha podido cambiar la pista de audio',
+	'player.error.subtitleTrackFailed': 'No se ha podido cambiar la pista de subtítulos',
+	'player.error.fullscreenFailed': 'No se ha podido cambiar el modo de pantalla completa',
+	'browser.foldersSkipped': 'No se han podido leer {count} carpeta(s); se han omitido',
+	'browser.noVideosSelection': 'No se encontraron vídeos en la selección.',
 
 	// Notifications (ToastHost)
 	'notify.dismiss': 'Cerrar',

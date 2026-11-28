@@ -486,11 +486,12 @@
 				e.preventDefault();
 				break;
 			case 'n':
-				if (hasNext) playNext();
+				// playNext() reports its own failures (toast) and keeps the queue index honest.
+				if (hasNext) void playNext();
 				e.preventDefault();
 				break;
 			case 'p':
-				if (hasPrev) playPrev();
+				if (hasPrev) void playPrev();
 				e.preventDefault();
 				break;
 			case 'Escape':

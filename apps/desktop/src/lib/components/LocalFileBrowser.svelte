@@ -33,6 +33,7 @@
 	import { isVideo, isAudio, isImage, isSubtitle } from '$lib/utils/media-types';
 	import { parentPath, baseName } from '$lib/utils/fs-path';
 	import { t } from '$lib/i18n';
+	import { notify } from '$lib/stores/notifications';
 	import {
 		Folder,
 		FolderOpen,
@@ -380,6 +381,7 @@
 					.filter((f) => selectedPaths.has(f.path))
 					.sort(byNaturalName);
 
+				const skipped: string[] = [];
 				for (const folder of selectedFolders) {
 					try {
 						// Already filtered to videos and naturally sorted by Rust.
@@ -389,7 +391,13 @@
 						);
 					} catch (e) {
 						log.warn('[LocalFileBrowser] Failed to scan folder:', folder.path, e);
+						skipped.push(`${folder.path}: ${e instanceof Error ? e.message : String(e)}`);
 					}
+				}
+				if (skipped.length > 0) {
+					notify('error', $t['browser.foldersSkipped'].replace('{count}', String(skipped.length)), {
+						detail: skipped.join('\n')
+					});
 				}
 			}
 

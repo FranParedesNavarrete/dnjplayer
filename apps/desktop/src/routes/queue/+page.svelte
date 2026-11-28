@@ -2,38 +2,14 @@
 	import { Layers, X, Trash2, Play, Music } from 'lucide-svelte';
 	import { t } from '$lib/i18n';
 	import { playlist, playlistIndex, playerActive } from '$lib/stores/player-ui';
-	import {
-		resolvePlayableUrl,
-		prefetchAround,
-		invalidate,
-		clearPrefetchCache
-	} from '$lib/services/prefetch-service';
-	import { loadVideo, cancelPreopen } from '$lib/services/player-service';
-	import { setProperty } from 'tauri-plugin-libmpv-api';
-	import { markWatched, toDbKey } from '$lib/services/db-service';
-	import { log } from '$lib/log';
+	import { invalidate, clearPrefetchCache } from '$lib/services/prefetch-service';
+	import { playAt, cancelPreopen } from '$lib/services/player-service';
 	import { goto } from '$app/navigation';
 
 	async function playItem(index: number) {
-		const items = $playlist;
-		if (index < 0 || index >= items.length) return;
-
-		const item = items[index];
-		playlistIndex.set(index);
-
-		try {
-			const url = await resolvePlayableUrl(item);
-			await loadVideo(url, item.name);
-			await setProperty('pause', 'no');
-			prefetchAround(index);
-			// toDbKey is required so local items aren't stored as bare (= Mega) keys.
-			markWatched(toDbKey(item.source, item.path), item.name).catch((e) =>
-				log.warn('[queue] Failed to mark watched:', e)
-			);
-			goto('/player');
-		} catch (e) {
-			log.error('[queue] Failed to play item:', e);
-		}
+		if (index < 0 || index >= $playlist.length) return;
+		// playAt() keeps the queue index consistent and reports failures itself.
+		if (await playAt(index)) goto('/player');
 	}
 
 	function removeItem(index: number) {

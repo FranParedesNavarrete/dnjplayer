@@ -17,6 +17,7 @@
 	import type { PlaylistItem } from '$lib/types/player';
 	import { Folder, Film, Music, Image, FileText, File, ArrowUp, Search, Cloud, Users, Check, Square, CheckSquare, Play, Loader2, Heart, X } from 'lucide-svelte';
 	import { t } from '$lib/i18n';
+	import { notify } from '$lib/stores/notifications';
 	import { isVideo, isAudio, isImage, isSubtitle } from '$lib/utils/media-types';
 
 	type SectionId = 'cloud' | 'shared';
@@ -291,6 +292,7 @@
 					.filter((f) => selectedPaths.has(f.path))
 					.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
 
+				const skipped: string[] = [];
 				for (const folder of selectedFolders) {
 					try {
 						const folderEntries = await megaListFiles(folder.path);
@@ -306,12 +308,18 @@
 						);
 					} catch (e) {
 						log.warn('[FileBrowser] Failed to load folder:', folder.path, e);
+						skipped.push(`${folder.path}: ${e instanceof Error ? e.message : String(e)}`);
 					}
+				}
+				if (skipped.length > 0) {
+					notify('error', $t['browser.foldersSkipped'].replace('{count}', String(skipped.length)), {
+						detail: skipped.join('\n')
+					});
 				}
 			}
 
 			if (playlistItems.length === 0) {
-				error = 'No video files found in selection.';
+				error = $t['browser.noVideosSelection'];
 				return;
 			}
 

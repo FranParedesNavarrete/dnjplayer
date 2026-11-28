@@ -106,6 +106,14 @@ export const en: Record<string, string> = {
 	'player.error.loadFailed': 'Could not play this video',
 	'player.error.detail': 'Details',
 	'player.error.streamExpired': 'The stream expired; reconnecting…',
+	'player.error.attachFailed': 'Could not attach the video surface to the window. The picture may not show; try closing and reopening the video.',
+	'player.error.subtitleAddFailed': 'Could not load the subtitle file',
+	'player.error.shaderFailed': 'Could not apply the Anime4K shaders',
+	'player.error.audioTrackFailed': 'Could not switch the audio track',
+	'player.error.subtitleTrackFailed': 'Could not switch the subtitle track',
+	'player.error.fullscreenFailed': 'Could not change full screen mode',
+	'browser.foldersSkipped': '{count} folder(s) could not be read and were skipped',
+	'browser.noVideosSelection': 'No video files found in selection.',
 
 	// Notifications (ToastHost)
 	'notify.dismiss': 'Dismiss',
