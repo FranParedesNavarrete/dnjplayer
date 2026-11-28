@@ -57,26 +57,41 @@ pub struct ImmersiveState {
 /// Enter or leave immersive full screen. macOS only; a no-op elsewhere, where the
 /// frontend uses real native full screen instead (the mpv window is composited on
 /// top of the webview there, so a Space transition costs us nothing).
+///
+/// Reports the real outcome of the AppKit work: the frontend flips
+/// `playerFullscreen` only on `Ok`, because a swallowed failure left the UI in
+/// "fullscreen" (sidebar hidden) while the window had not changed.
+///
+/// `async` on purpose: a sync command runs ON the main thread, and waiting for
+/// the main thread from there would deadlock.
 #[tauri::command]
-pub fn set_immersive_fullscreen(app: tauri::AppHandle, on: bool) -> Result<(), String> {
+pub async fn set_immersive_fullscreen(app: tauri::AppHandle, on: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        // AppKit only. Fire-and-forget, but `run_on_main_thread` keeps FIFO order,
-        // so a rapid enter/leave pair cannot save the immersive frame as the one to
-        // restore.
+        // `run_on_main_thread` keeps FIFO order, so a rapid enter/leave pair
+        // cannot save the immersive frame as the one to restore.
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let handle = app.clone();
         app.run_on_main_thread(move || {
-            if let Err(e) = apply_immersive(&handle, on) {
+            let result = apply_immersive(&handle, on);
+            if let Err(e) = &result {
                 log::warn!("[fullscreen] immersive {} failed: {}", on, e);
             }
+            let _ = tx.send(result);
         })
         .map_err(|e| format!("Failed to dispatch to main thread: {}", e))?;
+        tauri::async_runtime::spawn_blocking(move || {
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| "Timed out waiting for the window to change".to_string())?
+        })
+        .await
+        .map_err(|e| format!("Fullscreen task failed: {}", e))?
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, on);
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]

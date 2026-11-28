@@ -1426,6 +1426,27 @@ async function applyUserShaderPreset(): Promise<void> {
 export async function toggleFullscreen(): Promise<void> {
 	const win = getCurrentWindow();
 	const entering = !get(playerFullscreen);
+	try {
+		await applyWindowFullscreen(win, entering);
+	} catch (e) {
+		// The window did not change, so `playerFullscreen` must not either:
+		// flipping it anyway hid the sidebar around a window that was still
+		// windowed (or the reverse), with the state and the screen disagreeing.
+		log.error(`[player] fullscreen ${entering ? 'enter' : 'exit'} failed:`, e);
+		notify('error', get(t)['player.error.fullscreenFailed'], {
+			detail: e instanceof Error ? e.message : String(e)
+		});
+		return;
+	}
+	// Drives the layout: hides sidebar/chrome and fills the viewport so the video
+	// surface (which tracks the video area) covers the whole screen.
+	playerFullscreen.set(entering);
+	// mpv re-applies its own app icon whenever it rebuilds its window, which this
+	// transition can trigger, so claim the Dock tile back afterwards too.
+	invoke('restore_app_icon').catch(() => {});
+}
+
+async function applyWindowFullscreen(win: ReturnType<typeof getCurrentWindow>, entering: boolean): Promise<void> {
 	if (isMacOS) {
 		// Native fullscreen is a no-go with the child-window embedding: AppKit does
 		// move child windows into the fullscreen Space, but re-orders them ABOVE the
@@ -1449,12 +1470,6 @@ export async function toggleFullscreen(): Promise<void> {
 	} else {
 		await win.setFullscreen(entering);
 	}
-	// Drives the layout: hides sidebar/chrome and fills the viewport so the video
-	// surface (which tracks the video area) covers the whole screen.
-	playerFullscreen.set(entering);
-	// mpv re-applies its own app icon whenever it rebuilds its window, which this
-	// transition can trigger, so claim the Dock tile back afterwards too.
-	invoke('restore_app_icon').catch(() => {});
 }
 
 /** Exit fullscreen if active (e.g. when leaving the player page). */
