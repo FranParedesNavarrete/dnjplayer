@@ -1,6 +1,12 @@
+<script module lang="ts">
+	// Scroll offset of every folder visited, keyed by section + path. Module scope so
+	// it also survives leaving the browser (e.g. playing a file and coming back).
+	const scrollPositions = new Map<string, number>();
+</script>
+
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { megaListFiles, megaListShares, megaSearch } from '$lib/services/mega-service';
 	import {
 		resolvePlayableUrl,
@@ -31,6 +37,38 @@
 	let error = $state('');
 	let activeTab = $state<SectionId>('cloud');
 	let shares = $state<MegaShare[]>([]);
+	let browserEl: HTMLElement | undefined = $state();
+
+	function scrollKey(): string {
+		return activeTab === 'shared' && !isInsideShare ? 'shared:' : `path:${$currentPath}`;
+	}
+
+	/** The element that actually scrolls: the list itself or the first scrollable ancestor. */
+	function scrollContainer(): HTMLElement | null {
+		let el: HTMLElement | null = browserEl?.querySelector('.file-list') ?? browserEl ?? null;
+		while (el) {
+			const { overflowY } = getComputedStyle(el);
+			if ((overflowY === 'auto' || overflowY === 'scroll') && el.scrollHeight > el.clientHeight) {
+				return el;
+			}
+			el = el.parentElement;
+		}
+		return null;
+	}
+
+	function rememberScroll() {
+		if (searchActive) return; // a result list is not the folder's position
+		const el = scrollContainer();
+		if (el) scrollPositions.set(scrollKey(), el.scrollTop);
+	}
+
+	/** After a listing renders, put the folder back where the user left it (top if new). */
+	async function restoreScroll(key: string) {
+		await tick();
+		if (key !== scrollKey()) return; // navigated elsewhere meanwhile
+		const el = scrollContainer();
+		if (el) el.scrollTop = scrollPositions.get(key) ?? 0;
+	}
 
 	// Global recursive search state
 	let searchResults = $state<MegaEntry[]>([]);
@@ -96,6 +134,7 @@
 		} finally {
 			isLoading.set(false);
 		}
+		if (path === $currentPath) restoreScroll(`path:${path}`);
 	}
 
 	async function loadShares() {
@@ -112,6 +151,7 @@
 		} finally {
 			isLoading.set(false);
 		}
+		restoreScroll('shared:');
 	}
 
 	/**
@@ -181,6 +221,7 @@
 	}
 
 	function navigateToFolder(entry: MegaEntry) {
+		rememberScroll();
 		clearSelection();
 		// If we navigated from a search result, switch to the share section when
 		// the target lives inside an incoming share so the browse view loads it.
@@ -190,11 +231,13 @@
 	}
 
 	function navigateToShare(share: MegaShare) {
+		rememberScroll();
 		clearSelection();
 		currentPath.set(share.path);
 	}
 
 	function navigateUp() {
+		rememberScroll();
 		clearSelection();
 		const path = $currentPath;
 		if (activeTab === 'cloud' && path === '/') return;
@@ -211,6 +254,7 @@
 	}
 
 	function switchTab(tab: SectionId) {
+		rememberScroll();
 		clearSelection();
 		clearSearch();
 		activeTab = tab;
@@ -259,6 +303,7 @@
 			markWatched(entry.path, entry.name).then(() => {
 				watchedPaths = new Set([...watchedPaths, entry.path]);
 			}).catch((e) => log.warn('[FileBrowser] Failed to mark watched:', e));
+			rememberScroll();
 			goto('/player');
 		} catch (e) {
 			log.error('[FileBrowser] playVideo failed:', e);
@@ -337,6 +382,7 @@
 
 			log.info('[FileBrowser] Playlist loaded with', playlistItems.length, 'items');
 			clearSelection();
+			rememberScroll();
 			goto('/player');
 		} catch (e) {
 			log.error('[FileBrowser] playSelected failed:', e);
@@ -365,7 +411,7 @@
 	let files = $derived(sourceEntries.filter((e) => e.entry_type === 'file'));
 </script>
 
-<div class="file-browser">
+<div class="file-browser" bind:this={browserEl}>
 	<div class="section-tabs">
 		{#each SECTIONS as section}
 			<button
