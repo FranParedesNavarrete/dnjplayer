@@ -10,19 +10,19 @@ pub fn js_log(level: String, msg: String) {
     }
 }
 
-/// Native glue for embedding libmpv's video output inside the Tauri window.
-///
-/// - macOS: mpv (0.40+) IGNORES `wid`: its Swift backend (`video/out/mac/common.swift`)
-///   always creates its own NSWindow, and the old OpenGL `cocoa` context that honoured
-///   `wid` was removed. So we take mpv's window (from the `window-id` property), make
-///   it borderless and attach it as a child window ordered BELOW the Tauri window.
-///   The Tauri window is transparent and the DOM stops painting under the video area
-///   (`html.video-hole`, see app.css), so the video shows through and DOM elements can
-///   be drawn on top of it. `resize_mpv_window` moves the child to track `.video-area`.
-///   Everything that touches AppKit is dispatched to the main thread.
-/// - Windows: mpv's own window is re-parented as a child of the Tauri window via Win32
-///   (`SetParent`). It sits ON TOP of the webview, so DOM cannot overlap the video there.
-/// - Linux: tauri-plugin-libmpv handles embedding via --wid natively.
+// Native glue for embedding libmpv's video output inside the Tauri window.
+//
+// - macOS: mpv (0.40+) IGNORES `wid`: its Swift backend (`video/out/mac/common.swift`)
+//   always creates its own NSWindow, and the old OpenGL `cocoa` context that honoured
+//   `wid` was removed. So we take mpv's window (from the `window-id` property), make
+//   it borderless and attach it as a child window ordered BELOW the Tauri window.
+//   The Tauri window is transparent and the DOM stops painting under the video area
+//   (`html.video-hole`, see app.css), so the video shows through and DOM elements can
+//   be drawn on top of it. `resize_mpv_window` moves the child to track `.video-area`.
+//   Everything that touches AppKit is dispatched to the main thread.
+// - Windows: mpv's own window is re-parented as a child of the Tauri window via Win32
+//   (`SetParent`) and sent to `HWND_BOTTOM`, i.e. BELOW the transparent WebView2, like macOS.
+// - Linux: tauri-plugin-libmpv handles embedding via --wid natively.
 
 /// Debug harness: absolute path of a file the player page should load on mount,
 /// taken from the `DNJ_SMOKE_PLAY` environment variable. Always `None` in release
@@ -60,9 +60,8 @@ pub async fn attach_mpv_to_window(
         })
         .map_err(|e| format!("Failed to dispatch to main thread: {}", e))?;
 
-        return rx
-            .recv()
-            .map_err(|e| format!("Channel receive error: {}", e))?;
+        rx.recv()
+            .map_err(|e| format!("Channel receive error: {}", e))?
     }
 
     #[cfg(target_os = "windows")]
@@ -231,7 +230,7 @@ fn do_attach_mpv_macos(app: tauri::AppHandle, mpv_window_ptr: i64) -> Result<(),
             let old_window: Retained<NSWindow> =
                 unsafe { Retained::from_raw(old as *mut NSWindow) }
                     .ok_or("stored mpv window pointer was null")?;
-            unsafe { tauri_ns_window.removeChildWindow(&old_window) };
+            tauri_ns_window.removeChildWindow(&old_window);
             old_window.orderOut(None);
             drop(old_window); // balances our retain
             *slot = None;

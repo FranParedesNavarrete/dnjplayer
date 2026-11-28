@@ -1,6 +1,5 @@
 mod commands;
 mod mega;
-mod pipeline;
 mod util;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -141,9 +140,6 @@ pub fn run() {
                 .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepOne)
                 .build(),
         )
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
@@ -163,11 +159,6 @@ pub fn run() {
             commands::local::local_list_roots,
             commands::local::local_scan_folder,
             commands::local::local_search,
-            commands::pipeline::submit_job,
-            commands::pipeline::get_jobs,
-            commands::pipeline::cancel_job,
-            commands::library::get_library,
-            commands::library::update_playback_position,
             commands::player::js_log,
             commands::player::attach_mpv_to_window,
             commands::player::resize_mpv_window,
@@ -187,12 +178,10 @@ pub fn run() {
 
             // Start mega-cmd-server in background on app launch (non-blocking)
             std::thread::spawn(|| {
-                if mega::process::is_installed() {
-                    if mega::process::ensure_server().is_ok() {
-                        // Once per launch, not per command: reading the config is
-                        // a round trip to the server, and the values persist.
-                        mega::process::apply_cache_budget();
-                    }
+                if mega::process::is_installed() && mega::process::ensure_server().is_ok() {
+                    // Once per launch, not per command: reading the config is
+                    // a round trip to the server, and the values persist.
+                    mega::process::apply_cache_budget();
                 }
             });
             Ok(())

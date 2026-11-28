@@ -18,23 +18,6 @@ export async function getDb(): Promise<Database> {
 	return db;
 }
 
-export async function getSetting(key: string): Promise<string | null> {
-	const database = await getDb();
-	const result: { value: string }[] = await database.select(
-		'SELECT value FROM settings WHERE key = $1',
-		[key]
-	);
-	return result.length > 0 ? result[0].value : null;
-}
-
-export async function setSetting(key: string, value: string): Promise<void> {
-	const database = await getDb();
-	await database.execute(
-		'INSERT OR REPLACE INTO settings (key, value) VALUES ($1, $2)',
-		[key, value]
-	);
-}
-
 // --- Watched files ---
 //
 // Every function below that takes or returns a `key` deals in STORED ROW KEYS,

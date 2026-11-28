@@ -5,7 +5,6 @@ import {
 	getProperty,
 	observeProperties,
 	listenEvents,
-	destroy,
 	type MpvObservableProperty,
 	type MpvConfig
 } from 'tauri-plugin-libmpv-api';
@@ -85,7 +84,7 @@ import {
 	preferredSubtitleLang
 } from '$lib/stores/settings';
 import { activeShaderMode, shaderVariant as activeShaderVariant } from '$lib/stores/player';
-import { resolveResource, appLogDir } from '@tauri-apps/api/path';
+import { appLogDir } from '@tauri-apps/api/path';
 import { log } from '$lib/log';
 
 // Observable properties for mpv
@@ -674,36 +673,9 @@ function retryWithFreshUrl(): boolean {
 	return true;
 }
 
-/**
- * Destroy mpv player and clean up.
- */
-export async function destroyPlayer(): Promise<void> {
-	if (!initialized) return;
-	// Last chance to record where the user was, before mpv stops reporting it.
-	await persistPlaybackPosition();
-	stopPositionTimer();
-	currentResumeTarget = null;
-	if (unsubscribePause) {
-		unsubscribePause();
-		unsubscribePause = null;
-	}
-	if (unlistenProperties) {
-		unlistenProperties();
-		unlistenProperties = null;
-	}
-	if (unlistenEvents) {
-		unlistenEvents();
-		unlistenEvents = null;
-	}
-	// Invalidate in-flight track reads so a reply can't land on a fresh instance.
-	loadGeneration++;
-	for (const unsub of unsubscribeLangPrefs) unsub();
-	unsubscribeLangPrefs = [];
-	cancelPreopenTracking();
-	await destroy();
-	initialized = false;
-	playerActive.set(false);
-}
+// There is deliberately no destroyPlayer(): mpv is never torn down, neither on
+// navigation nor on exit. Destroying it races CoreAudio's hotplug callback and
+// SIGSEGVs (CLAUDE.md hard constraint 4); the OS reclaims it with the process.
 
 /**
  * Everything that must happen BEFORE mpv starts on a new file, shared by both
@@ -1068,16 +1040,6 @@ export async function resetVideoAdjustments(): Promise<void> {
 	for (const [prop, val] of Object.entries(defaults)) {
 		await setVideoAdjustment(prop, val);
 	}
-}
-
-export function getDefaultAdjustments(): VideoAdjustments {
-	return {
-		brightness: 0,
-		contrast: 0,
-		saturation: 0,
-		gamma: 0,
-		hue: 0,
-	};
 }
 
 // --- Audio / subtitle tracks ---
@@ -1477,14 +1439,6 @@ export async function exitFullscreen(): Promise<void> {
 	if (get(playerFullscreen)) {
 		await toggleFullscreen();
 	}
-}
-
-export async function isFullscreen(): Promise<boolean> {
-	return get(playerFullscreen);
-}
-
-export function isPlayerInitialized(): boolean {
-	return initialized;
 }
 
 // --- Dev smoke harness ---

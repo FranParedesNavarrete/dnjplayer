@@ -107,14 +107,15 @@ fn server_candidates() -> Vec<String> {
 
 /// Platform-specific install instructions for error messages.
 fn install_hint() -> &'static str {
-    #[cfg(target_os = "windows")]
-    { return "Install MEGAcmd from https://mega.io/cmd (Windows installer)"; }
-    #[cfg(target_os = "macos")]
-    { return "Install MEGAcmd from https://mega.io/cmd or: brew install --cask megacmd"; }
-    #[cfg(target_os = "linux")]
-    { return "Install MEGAcmd: https://mega.io/cmd (available as .deb, .rpm, etc.)"; }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    { "Install MEGAcmd from https://mega.io/cmd" }
+    if cfg!(target_os = "windows") {
+        "Install MEGAcmd from https://mega.io/cmd (Windows installer)"
+    } else if cfg!(target_os = "macos") {
+        "Install MEGAcmd from https://mega.io/cmd or: brew install --cask megacmd"
+    } else if cfg!(target_os = "linux") {
+        "Install MEGAcmd: https://mega.io/cmd (available as .deb, .rpm, etc.)"
+    } else {
+        "Install MEGAcmd from https://mega.io/cmd"
+    }
 }
 
 /// Start mega-cmd-server as a background process.

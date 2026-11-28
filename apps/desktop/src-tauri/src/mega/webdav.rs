@@ -81,7 +81,7 @@ fn parse_webdav_url(text: &str) -> Option<String> {
             let end = url_part
                 .find(char::is_whitespace)
                 .unwrap_or(url_part.len());
-            let url = url_part[..end].trim_end_matches(|c: char| c == '.' || c == ',');
+            let url = url_part[..end].trim_end_matches(['.', ',']);
             return Some(url.to_string());
         }
     }
