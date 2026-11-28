@@ -188,13 +188,27 @@ fn do_attach_mpv_macos(app: tauri::AppHandle, mpv_window_ptr: i64) -> Result<(),
 
     let tauri_ns_window = tauri_ns_window(&app)?;
 
-    // Get mpv's NSWindow from the raw pointer
+    // The pointer comes from the webview (an arbitrary i64 as far as Rust can
+    // tell), and `Retained::retain` on a bogus address is undefined behaviour.
+    // So never dereference it until it has been matched, by address only,
+    // against the windows AppKit itself says this process owns. The Tauri window
+    // is excluded: parenting it to itself would be a bug at best.
+    let mtm = objc2_foundation::MainThreadMarker::new().ok_or("not on the main thread")?;
+    let tauri_addr = Retained::as_ptr(&tauri_ns_window) as isize;
+    let known = objc2_app_kit::NSApplication::sharedApplication(mtm)
+        .windows()
+        .iter()
+        .any(|w| Retained::as_ptr(&w) as isize == mpv_window_ptr as isize);
+    if mpv_window_ptr == 0 || mpv_window_ptr as isize == tauri_addr || !known {
+        return Err(format!(
+            "window pointer {:#x} is not one of this application's windows",
+            mpv_window_ptr
+        ));
+    }
+
+    // Get mpv's NSWindow from the (now validated) raw pointer
     let mpv_ns_window: Retained<NSWindow> = unsafe {
-        let ptr = mpv_window_ptr as *mut NSWindow;
-        if ptr.is_null() {
-            return Err("mpv window pointer is null".into());
-        }
-        Retained::retain(ptr).ok_or("Failed to retain mpv NSWindow")?
+        Retained::retain(mpv_window_ptr as *mut NSWindow).ok_or("Failed to retain mpv NSWindow")?
     };
 
     // Borderless, no shadow: it must look like part of our window, not a window.
@@ -206,6 +220,24 @@ fn do_attach_mpv_macos(app: tauri::AppHandle, mpv_window_ptr: i64) -> Result<(),
     let state = app.state::<crate::MpvWindowState>();
     let mut slot = state.mac_mpv_window.lock().map_err(|e| e.to_string())?;
     let already_attached = *slot == Some(mpv_window_ptr as isize);
+
+    // A DIFFERENT window than the one we hold means mpv rebuilt its window. The
+    // old one would otherwise stay parented (and retained) forever, drawing a
+    // stale surface under the UI: detach it, hide it and drop our retain.
+    if let Some(old) = *slot {
+        if old != mpv_window_ptr as isize {
+            // SAFETY: `old` was retained by us in an earlier attach and never
+            // released, so it is still a live NSWindow; main thread.
+            let old_window: Retained<NSWindow> =
+                unsafe { Retained::from_raw(old as *mut NSWindow) }
+                    .ok_or("stored mpv window pointer was null")?;
+            unsafe { tauri_ns_window.removeChildWindow(&old_window) };
+            old_window.orderOut(None);
+            drop(old_window); // balances our retain
+            *slot = None;
+            log::info!("[player] released the previous mpv window");
+        }
+    }
 
     if !already_attached {
         // Fully transparent until the first resize positions it over the video
