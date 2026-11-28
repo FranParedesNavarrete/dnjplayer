@@ -11,12 +11,6 @@ pub struct MegaEntry {
 }
 
 #[derive(Debug, Serialize)]
-pub struct MegaUser {
-    pub email: String,
-    pub name: String,
-}
-
-#[derive(Debug, Serialize)]
 pub struct MegaStatus {
     pub installed: bool,
     pub server_running: bool,
@@ -24,8 +18,27 @@ pub struct MegaStatus {
     pub email: Option<String>,
 }
 
+/// Run a blocking MEGAcmd body on the blocking pool.
+///
+/// Every `client::exec` can block for up to 60 s (and `ensure_server` sleeps),
+/// and Tauri runs `async` commands on the shared tokio runtime, so doing that
+/// inline would stall unrelated IPC. Same pattern as `commands::local`.
+async fn blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("MEGAcmd task failed: {}", e))?
+}
+
 #[tauri::command]
 pub async fn mega_check_status() -> Result<MegaStatus, String> {
+    blocking(check_status_blocking).await
+}
+
+fn check_status_blocking() -> Result<MegaStatus, String> {
     let installed = process::is_installed();
     if !installed {
         return Ok(MegaStatus {
@@ -65,7 +78,7 @@ pub async fn mega_check_status() -> Result<MegaStatus, String> {
 
 #[tauri::command]
 pub async fn mega_ensure_server() -> Result<(), String> {
-    process::ensure_server()
+    blocking(process::ensure_server).await
 }
 
 /// Identity token of the mega-cmd-server instance we are currently talking to.
@@ -126,6 +139,14 @@ pub async fn mega_login(
     password: String,
     auth_code: Option<String>,
 ) -> Result<LoginOutcome, String> {
+    blocking(move || login_blocking(email, password, auth_code)).await
+}
+
+fn login_blocking(
+    email: String,
+    password: String,
+    auth_code: Option<String>,
+) -> Result<LoginOutcome, String> {
     // Ensure server is running before login
     process::ensure_server()?;
 
@@ -160,41 +181,58 @@ pub async fn mega_login(
                 })
             }
         }
-        Err(client::ExecError::Failed(msg)) => Err(msg),
+        Err(
+            client::ExecError::Failed(msg)
+            | client::ExecError::TimedOut(msg)
+            | client::ExecError::Unavailable(msg),
+        ) => Err(msg),
     }
 }
 
 #[tauri::command]
 pub async fn mega_logout() -> Result<String, String> {
-    // Stop all WebDAV before logout
-    let _ = webdav::stop_all();
-    client::exec(&["logout"])
-}
-
-#[tauri::command]
-pub async fn mega_whoami() -> Result<MegaUser, String> {
-    let output = client::exec(&["whoami"])?;
-    let email = parse_whoami_email(&output).unwrap_or_default();
-    Ok(MegaUser {
-        email,
-        name: String::new(),
+    blocking(|| {
+        // Stop all WebDAV before logout
+        let _ = webdav::stop_all();
+        client::exec(&["logout"])
     })
+    .await
 }
 
 #[tauri::command]
 pub async fn mega_list_files(path: String) -> Result<Vec<MegaEntry>, String> {
-    // Try fast listing first (no metadata), fall back to detailed listing.
-    // Plain `ls` is much faster for large shared folders because it skips
-    // fetching size/date metadata for every entry.
-    let output = match client::exec(&["ls", &path]) {
-        Ok(out) => out,
-        Err(_) => {
-            // Fallback to ls -l if plain ls fails for some reason
-            client::exec(&["ls", "-l", &path])?
-        }
-    };
+    blocking(move || {
+        // Try fast listing first (no metadata), fall back to detailed listing.
+        // Plain `ls` is much faster for large shared folders because it skips
+        // fetching size/date metadata for every entry.
+        let output = match client::exec_detailed(&["ls", &path]) {
+            Ok(out) => out,
+            // A timeout means the listing itself is too slow; `ls -l` is slower
+            // still, and would just burn another 60 s.
+            Err(e) if !should_retry_ls_long(&e) => return Err(error_message(e)),
+            Err(_) => client::exec(&["ls", "-l", &path])?,
+        };
+        Ok(parse_ls_output(&path, &output))
+    })
+    .await
+}
 
-    Ok(parse_ls_output(&path, &output))
+/// Retry `ls` as `ls -l` only when the first attempt failed quickly. Not on a
+/// timeout (it would time out again) and not on a prompt (nothing to answer).
+fn should_retry_ls_long(e: &client::ExecError) -> bool {
+    matches!(
+        e,
+        client::ExecError::Failed(_) | client::ExecError::Unavailable(_)
+    )
+}
+
+fn error_message(e: client::ExecError) -> String {
+    match e {
+        client::ExecError::Failed(m)
+        | client::ExecError::TimedOut(m)
+        | client::ExecError::Unavailable(m) => m,
+        client::ExecError::Prompted => "MEGAcmd asked for input unexpectedly".to_string(),
+    }
 }
 
 /// Parse `ls` / `ls -l` output into entries under `path`.
@@ -321,8 +359,11 @@ pub struct MegaShare {
 /// Mount lines look like: INSHARE on //from/user@email.com:FolderName (read access)
 #[tauri::command]
 pub async fn mega_list_shares() -> Result<Vec<MegaShare>, String> {
-    let output = client::exec(&["mount"])?;
-    Ok(parse_mount_shares(&output))
+    blocking(|| {
+        let output = client::exec(&["mount"])?;
+        Ok(parse_mount_shares(&output))
+    })
+    .await
 }
 
 /// Parse `mount` output. Only `INSHARE` lines matter:
@@ -391,6 +432,10 @@ const SEARCH_MAX_DEPTH: usize = 4;
 /// re-prepend it to keep paths usable for navigation/playback.
 #[tauri::command]
 pub async fn mega_search(query: String, roots: Vec<String>) -> Result<Vec<MegaEntry>, String> {
+    blocking(move || search_blocking(query, roots)).await
+}
+
+fn search_blocking(query: String, roots: Vec<String>) -> Result<Vec<MegaEntry>, String> {
     let pattern = format!("--pattern=*{}*", query);
     let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -480,9 +525,12 @@ fn parse_find_output(root: &str, output: &str) -> Vec<MegaEntry> {
 
 #[tauri::command]
 pub async fn mega_get_webdav_url(remote_path: String) -> Result<String, String> {
-    // Ensure server is running
-    process::ensure_server()?;
-    webdav::serve(&remote_path)
+    blocking(move || {
+        // Ensure server is running
+        process::ensure_server()?;
+        webdav::serve(&remote_path)
+    })
+    .await
 }
 
 /// Open the official MEGAcmd download page in the user's browser. The page
@@ -506,12 +554,6 @@ pub fn mega_open_install_page() -> Result<(), String> {
         .map_err(|e| format!("Failed to open browser: {}", e))
 }
 
-#[tauri::command]
-pub async fn mega_stop_webdav() -> Result<String, String> {
-    webdav::stop_all()?;
-    Ok("All WebDAV locations stopped".to_string())
-}
-
 /// Parse email from mega-whoami output.
 /// Output format: "Account e-mail: user@example.com"
 fn parse_whoami_email(output: &str) -> Option<String> {
@@ -532,6 +574,14 @@ mod tests {
             .iter()
             .map(|e| (e.name.as_str(), e.entry_type.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn ls_long_retry_skips_timeouts_and_prompts() {
+        assert!(should_retry_ls_long(&client::ExecError::Failed("x".into())));
+        assert!(should_retry_ls_long(&client::ExecError::Unavailable("x".into())));
+        assert!(!should_retry_ls_long(&client::ExecError::TimedOut("x".into())));
+        assert!(!should_retry_ls_long(&client::ExecError::Prompted));
     }
 
     #[test]
