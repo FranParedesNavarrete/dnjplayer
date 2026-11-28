@@ -65,6 +65,7 @@ import {
 	getPlaybackPosition,
 	clearPlaybackPosition
 } from '$lib/services/db-service';
+import { NavigationTracker, relativeTarget } from '$lib/utils/navigation';
 import { resolvePlayableUrl, prefetchAround, invalidate } from '$lib/services/prefetch-service';
 import {
 	shouldStorePosition,
@@ -627,7 +628,18 @@ function handleLoadError(event: { error?: number; file_error?: string }): void {
  */
 function reportLoadFailure(detail: string): void {
 	playbackError.set(detail);
-	exitFullscreen().catch((e) => log.warn('[player] Could not leave fullscreen:', e));
+	exitFullscreen()
+		.catch((e) => log.warn('[player] Could not leave fullscreen:', e))
+		.finally(() => {
+			// toggleFullscreen() leaves the state alone when the window change fails.
+			// Here that would strand the user (sidebar hidden, overlay unmounted, no
+			// shortcuts), so as a last resort the layout flag is reset regardless;
+			// the window may still be immersive, but the sidebar is back.
+			if (get(playerFullscreen)) {
+				log.warn('[player] Fullscreen exit failed; forcing the layout out of fullscreen');
+				playerFullscreen.set(false);
+			}
+		});
 	// The periodic position tick would otherwise keep writing to SQLite for the rest
 	// of the session, against a file that is not playing.
 	stopPositionTimer();
@@ -804,6 +816,7 @@ export async function loadVideo(url: string, title?: string): Promise<void> {
 		throw e;
 	}
 	log.info('[player] loadfile command succeeded');
+	loadAccepted = true;
 
 	// Start paused so the user decides when to play.
 	await setProperty('pause', 'yes');
@@ -1607,6 +1620,7 @@ async function advanceToPreopened(index: number, item: PlaylistItem): Promise<bo
 
 		await prepareForNextFile(armed.url);
 		await command('playlist-next', ['force']);
+		loadAccepted = true;
 		// Drop the entry we just left, so mpv's playlist is back to a single entry
 		// and the next pre-open starts from a known shape. Without this it grows by
 		// one per episode and `playlist-count >= 2` above stops meaning anything.
@@ -1630,32 +1644,54 @@ async function advanceToPreopened(index: number, item: PlaylistItem): Promise<bo
 // --- Playlist navigation ---
 
 let autoAdvancing = false;
+/** Set by the two load paths the moment mpv accepts a file; read by playAt() to tell a failed load from a failed follow-up. */
+let loadAccepted = false;
+
+const navigation = new NavigationTracker();
+/** Tail of the load queue: loads run strictly one after another (see playAt). */
+let loadChain: Promise<void> = Promise.resolve();
+/** Queue index of the item mpv last accepted; what a failed navigation rolls back to. */
+let loadedIndex = 0;
 
 /**
  * Move the player to queue item `target`. The single path behind next, previous
  * and "play this one" in the queue page.
  *
  * `playlistIndex` is committed only once there is something to load: the URL is
- * resolved FIRST (that is the step that fails when MEGAcmd is down), and if the
- * load itself throws the previous index is restored. Setting it up front used
- * to leave the queue pointing at an item mpv never opened, so the highlighted
- * row, the next/previous buttons and `retryWithFreshUrl` (which reloads the
- * item at `playlistIndex`) all disagreed with what was actually playing.
+ * resolved FIRST (that is the step that fails when MEGAcmd is down). If the load
+ * itself fails the index goes back to the item mpv still has; but once mpv has
+ * accepted the file (`loadfile` / `playlist-next` succeeded) the index stays on
+ * it and a later hiccup (un-pausing) is only reported.
+ *
+ * Concurrency (see utils/navigation.ts): the latest call wins. Resolving a Mega
+ * URL is slow enough for n/n/n or an EOF auto-advance to overlap, so a call that
+ * has been superseded neither loads, nor rolls back, nor reports; and loads are
+ * serialized so two never interleave their `prepareForNextFile` steps.
  *
  * Returns true on success. On failure the user has already been told, so
  * callers only need to skip their own follow-up (e.g. navigating to /player).
  */
 export async function playAt(target: number): Promise<boolean> {
-	const items = get(playlist);
-	const item = items[target];
+	const item = get(playlist)[target];
 	if (!item) return false;
 
-	const previous = get(playlistIndex);
+	if (!navigation.inFlight) loadedIndex = get(playlistIndex);
+	const token = navigation.begin(target);
+	const predecessor = loadChain;
+	let release: () => void = () => {};
+	loadChain = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+
 	try {
 		const url = await resolvePlayableUrl(item);
+		await predecessor;
+		if (!navigation.isLatest(token)) return false; // superseded: a newer call loads instead
+
 		// loadVideo() derives the resume key from `playlistIndex`, so it has to be
 		// in place before the load starts (see currentResumeKey).
 		playlistIndex.set(target);
+		loadAccepted = false;
 		try {
 			// Warm path first: if this item is the one mpv has already opened,
 			// moving to it is effectively instant (0.01 s measured) instead of a
@@ -1663,12 +1699,26 @@ export async function playAt(target: number): Promise<boolean> {
 			if (!(await advanceToPreopened(target, item))) {
 				await loadVideo(url, item.name);
 			}
+		} catch (e) {
+			if (loadAccepted) {
+				// mpv is already on the target: keep the index, tell the user.
+				loadedIndex = target;
+			} else {
+				// mpv kept playing whatever it had: put the queue back in step with it.
+				playlistIndex.set(loadedIndex);
+				currentResumeTarget = currentResumeKey();
+			}
+			throw e;
+		}
+		loadedIndex = target;
+		try {
 			await setProperty('pause', 'no');
 		} catch (e) {
-			// mpv kept playing whatever it had: put the queue back in step with it.
-			playlistIndex.set(previous);
-			currentResumeTarget = currentResumeKey();
-			throw e;
+			log.warn('[player] Could not start playback after loading:', e);
+			notify('error', get(t)['player.error.loadFailed'], {
+				detail: `${item.name}: ${e instanceof Error ? e.message : String(e)}`,
+				persistent: true
+			});
 		}
 		prefetchAround(target);
 		// Must go through toDbKey: a bare path is read back as a Mega path, which
@@ -1679,25 +1729,27 @@ export async function playAt(target: number): Promise<boolean> {
 		);
 		return true;
 	} catch (e) {
+		if (!navigation.isLatest(token)) return false;
 		log.error(`[player] playAt(${target}) failed:`, e);
 		notify('error', get(t)['player.error.loadFailed'], {
 			detail: `${item.name}: ${e instanceof Error ? e.message : String(e)}`,
 			persistent: true
 		});
 		return false;
+	} finally {
+		navigation.finish(token);
+		release();
 	}
 }
 
 export async function playNext(): Promise<boolean> {
-	const idx = get(playlistIndex);
-	if (idx >= get(playlist).length - 1) return false;
-	return playAt(idx + 1);
+	const target = relativeTarget(navigation.baseIndex(get(playlistIndex)), 1, get(playlist).length);
+	return target === null ? false : playAt(target);
 }
 
 export async function playPrev(): Promise<boolean> {
-	const idx = get(playlistIndex);
-	if (idx <= 0) return false;
-	return playAt(idx - 1);
+	const target = relativeTarget(navigation.baseIndex(get(playlistIndex)), -1, get(playlist).length);
+	return target === null ? false : playAt(target);
 }
 
 /**
@@ -1709,7 +1761,9 @@ export async function playPrev(): Promise<boolean> {
  * whenever the user paused or seeked within a second of the end, so it is gone.
  */
 function triggerAutoAdvance(): void {
-	if (autoAdvancing) return;
+	// A navigation already under way (the user pressed next) owns the queue:
+	// advancing again would skip an episode.
+	if (autoAdvancing || navigation.inFlight) return;
 	const items = get(playlist);
 	const idx = get(playlistIndex);
 	if (idx >= items.length - 1) return; // nothing to advance to
