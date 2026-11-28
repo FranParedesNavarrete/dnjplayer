@@ -313,7 +313,7 @@ let loadGeneration = 0;
 // Sampling policy: every 15 s (POSITION_SAVE_INTERVAL_MS) while a file is loaded, plus on every pause, on
 // stop/unload, on EOF, and before loading the next file. The periodic tick is
 // what covers the case the other hooks cannot — the app being killed, losing
-// power, or crashing — so at worst a minute of progress is lost.
+// power, or crashing — so at worst 15 s of progress is lost.
 //
 // Resume is SILENT (no "continue watching?" prompt), like Nuvio. A prompt would
 // have to be answered before every single episode of a queue, it cannot be
