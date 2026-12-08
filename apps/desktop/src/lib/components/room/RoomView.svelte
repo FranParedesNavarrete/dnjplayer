@@ -20,6 +20,7 @@
 		roomRole,
 		roomStatus,
 		roomName,
+		inviteCode,
 		selfPeer,
 		members,
 		pendingJoins,
@@ -60,7 +61,7 @@
 <div class="room-view" class:compact>
 	<header class="head">
 		<div class="head-top">
-			<span class="head-icon"><Users size={compact ? 15 : 20} strokeWidth={1.9} /></span>
+			{#if compact}<span class="head-icon"><Users size={15} strokeWidth={1.9} /></span>{/if}
 			<div class="head-text">
 				<h3>{isHost ? $roomName : hostName}</h3>
 				<div class="chips">
@@ -72,26 +73,41 @@
 					{#if !isHost && $connInfo}{@render connBadge($connInfo.direct, $connInfo.rttMs)}{/if}
 				</div>
 			</div>
-		</div>
-		{#if isHost}
-			<div class="toolbar">
-				<button class="btn" onclick={() => void copyInvite()}>
-					<Copy size={14} strokeWidth={2} />{$t['room.copyInvite']}
+			<!-- On the page the way out sits with the title, where "close" is
+			     expected; the player panel keeps it at the bottom (see .footer). -->
+			{#if !compact}
+				<button class="btn leave" onclick={() => void leaveRoom()}>
+					<LogOut size={14} strokeWidth={2} />{isHost ? $t['room.close'] : $t['room.leave']}
 				</button>
-				<label class="policy">
-					<span>{$t['room.guestControl']}</span>
-					<select
-						value={$guestControl}
-						onchange={(e) => void setGuestControl(e.currentTarget.value as GuestControl)}
-					>
-						{#each POLICIES as p (p)}
-							<option value={p}>{label(`room.guestControl.${p}`)}</option>
-						{/each}
-					</select>
-				</label>
-			</div>
-		{/if}
+			{/if}
+		</div>
 	</header>
+
+	<!-- One list, one row per thing (same shape as the lobby on /room). In the
+	     compact player panel `.rows` dissolves and its children stack as before. -->
+	<div class="rows">
+	{#if isHost}
+		<div class="row">
+			<div class="row-text">
+				<b>{$t['room.invite']}</b>
+				{#if !compact && $inviteCode}<span class="code">{$inviteCode}</span>{/if}
+			</div>
+			<button class="btn primary" onclick={() => void copyInvite()}>
+				<Copy size={14} strokeWidth={2} />{$t['room.copyInvite']}
+			</button>
+		</div>
+		<label class="row">
+			<span class="row-text"><b>{$t['room.guestControl']}</b></span>
+			<select
+				value={$guestControl}
+				onchange={(e) => void setGuestControl(e.currentTarget.value as GuestControl)}
+			>
+				{#each POLICIES as p (p)}
+					<option value={p}>{label(`room.guestControl.${p}`)}</option>
+				{/each}
+			</select>
+		</label>
+	{/if}
 
 	{#if isHost && $pendingJoins.length > 0}
 		<section class="pending-card">
@@ -208,12 +224,15 @@
 			<p class="empty">{$t['room.noMembers']}</p>
 		{/each}
 	</section>
-
-	<div class="footer">
-		<button class="btn leave" onclick={() => void leaveRoom()}>
-			<LogOut size={14} strokeWidth={2} />{isHost ? $t['room.close'] : $t['room.leave']}
-		</button>
 	</div>
+
+	{#if compact}
+		<div class="footer">
+			<button class="btn leave" onclick={() => void leaveRoom()}>
+				<LogOut size={14} strokeWidth={2} />{isHost ? $t['room.close'] : $t['room.leave']}
+			</button>
+		</div>
+	{/if}
 </div>
 
 <style>
@@ -481,20 +500,97 @@
 		gap: 10px;
 		margin-top: 8px;
 	}
-	.toolbar {
+	.row {
 		display: flex;
-		flex-wrap: wrap;
 		align-items: center;
-		gap: 10px;
+		gap: 16px;
 	}
-	.policy {
+	.row-text {
+		flex: 1;
+		min-width: 0;
 		display: flex;
-		align-items: center;
+		flex-direction: column;
+		gap: 2px;
+	}
+	.code {
+		font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+		font-size: 0.8rem;
+		color: var(--text-secondary);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	/* Player panel: no list chrome, the rows simply stack with the rest. */
+	.compact .rows {
+		display: contents;
+	}
+	.compact .row {
 		gap: 8px;
-		margin-left: auto;
 	}
-	.policy span {
+	.compact .row-text b {
+		font-weight: 400;
 		opacity: 0.7;
+	}
+	/* /room page: one bordered list, a divider between rows. */
+	.room-view:not(.compact) {
+		gap: 24px;
+	}
+	.room-view:not(.compact) .head-top {
+		justify-content: space-between;
+	}
+	.room-view:not(.compact) .head h3 {
+		font-size: 1.5rem;
+		font-weight: 600;
+	}
+	.room-view:not(.compact) .chips {
+		margin-top: 6px;
+	}
+	.room-view:not(.compact) .rows {
+		display: flex;
+		flex-direction: column;
+		border: 1px solid var(--border);
+		border-radius: 12px;
+		background: var(--bg-secondary);
+	}
+	.room-view:not(.compact) .rows > :global(*) {
+		margin: 0;
+		padding: 16px 20px;
+		border: 0;
+		border-radius: 0;
+		background: transparent;
+	}
+	.room-view:not(.compact) .rows > :global(* + *) {
+		border-top: 1px solid var(--border);
+	}
+	.room-view:not(.compact) .rows > .pending-card {
+		background: color-mix(in srgb, var(--warning, #d29922) 10%, transparent);
+	}
+	.room-view:not(.compact) .row-text b {
+		font-size: 0.9375rem;
+	}
+	/* Same control size as the lobby's buttons and inputs. */
+	.room-view:not(.compact) .btn,
+	.room-view:not(.compact) select {
+		font-size: 0.875rem;
+	}
+	.room-view:not(.compact) select {
+		width: 260px;
+		padding: 8px 10px;
+		background: var(--bg-primary);
+		border-color: var(--border);
+	}
+	.btn.primary {
+		padding: 8px 16px;
+		border-color: transparent;
+		background: var(--accent, #58a6ff);
+		color: var(--bg-primary, #0d1117);
+		font-weight: 600;
+	}
+	.btn.primary:hover {
+		background: var(--accent-hover, #79c0ff);
+	}
+	.compact .btn.primary {
+		padding: 5px 10px;
 	}
 	select {
 		background: var(--soft);

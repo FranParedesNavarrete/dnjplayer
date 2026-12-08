@@ -77,6 +77,7 @@
 		RotateCw,
 		X,
 		Users,
+		TriangleAlert,
 	} from 'lucide-svelte';
 	import { t } from '$lib/i18n';
 	import { log } from '$lib/log';
@@ -323,6 +324,12 @@
 
 	// --- Misc actions --------------------------------------------------------
 
+	// Hosting a room while playing a local file: the guests are NOT seeing it
+	// (rooms only announce Mega items — see hostOnItem in room-service). Kept on
+	// screen for as long as it is true, because the one-off toast is easy to miss.
+	let hostingLocalFile = $derived(
+		$roomRole === 'host' && $playlist[$playlistIndex]?.source === 'local'
+	);
 	let hasPrev = $derived($playlistIndex > 0);
 	let hasNext = $derived($playlistIndex < $playlist.length - 1);
 	let hasTrackChoices = $derived($audioTracks.length > 1 || $subtitleTracks.length > 0);
@@ -618,6 +625,12 @@
 		</button>
 		<span class="video-title">{$currentVideoTitle ?? $filename ?? ''}</span>
 		<div class="top-actions">
+			{#if hostingLocalFile}
+				<span class="room-chip warn" title={$t['room.chipLocalTip']}>
+					<TriangleAlert size={13} strokeWidth={2} />
+					{$t['room.chipLocal']}
+				</span>
+			{/if}
 			{#if $roomRole !== 'none'}
 				<span class="room-chip">
 					<Users size={13} strokeWidth={2} />
@@ -1229,6 +1242,11 @@
 		background: var(--ov-chip);
 		border: 1px solid var(--ov-chip-border);
 		color: var(--ov-text);
+	}
+
+	.room-chip.warn {
+		border-color: var(--warning, #d29922);
+		color: var(--warning, #d29922);
 	}
 
 	.room-btn.pulse {
