@@ -57,26 +57,76 @@ pub struct ImmersiveState {
 /// Enter or leave immersive full screen. macOS only; a no-op elsewhere, where the
 /// frontend uses real native full screen instead (the mpv window is composited on
 /// top of the webview there, so a Space transition costs us nothing).
+///
+/// Reports the real outcome of the AppKit work: the frontend flips
+/// `playerFullscreen` only on `Ok`, because a swallowed failure left the UI in
+/// "fullscreen" (sidebar hidden) while the window had not changed.
+///
+/// `async` on purpose: a sync command runs ON the main thread, and waiting for
+/// the main thread from there would deadlock.
 #[tauri::command]
-pub fn set_immersive_fullscreen(app: tauri::AppHandle, on: bool) -> Result<(), String> {
+pub async fn set_immersive_fullscreen(app: tauri::AppHandle, on: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        // AppKit only. Fire-and-forget, but `run_on_main_thread` keeps FIFO order,
-        // so a rapid enter/leave pair cannot save the immersive frame as the one to
-        // restore.
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::Arc;
+
+        // PENDING -> STARTED (closure won) or CANCELLED (timeout won). Exactly one
+        // side wins the compare-exchange, so a timeout never leaves the closure to
+        // apply the change later behind a UI that was told it failed.
+        const PENDING: u8 = 0;
+        const STARTED: u8 = 1;
+        const CANCELLED: u8 = 2;
+        let phase = Arc::new(AtomicU8::new(PENDING));
+
+        // `run_on_main_thread` keeps FIFO order, so a rapid enter/leave pair
+        // cannot save the immersive frame as the one to restore.
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let handle = app.clone();
+        let closure_phase = phase.clone();
         app.run_on_main_thread(move || {
-            if let Err(e) = apply_immersive(&handle, on) {
+            if closure_phase
+                .compare_exchange(PENDING, STARTED, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return; // cancelled: the caller already reported a failure
+            }
+            let result = apply_immersive(&handle, on);
+            // mpv rebuilds its window around a fullscreen change and re-applies its
+            // logo; re-arm the icon watch whether or not the change succeeded.
+            crate::commands::player::ensure_app_icon(&handle);
+            if let Err(e) = &result {
                 log::warn!("[fullscreen] immersive {} failed: {}", on, e);
             }
+            let _ = tx.send(result);
         })
         .map_err(|e| format!("Failed to dispatch to main thread: {}", e))?;
+        tauri::async_runtime::spawn_blocking(move || {
+            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(result) => result,
+                Err(_) => {
+                    if phase
+                        .compare_exchange(PENDING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        Err("Timed out waiting for the window to change".to_string())
+                    } else {
+                        // The closure already started: it is applying the change
+                        // right now, so wait for its real outcome.
+                        rx.recv()
+                            .map_err(|_| "The window change was interrupted".to_string())?
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|e| format!("Fullscreen task failed: {}", e))?
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, on);
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]

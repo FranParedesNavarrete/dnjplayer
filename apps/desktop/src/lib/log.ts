@@ -4,9 +4,10 @@
  * so we invoke a Tauri command to print from the Rust side.
  */
 import { invoke } from '@tauri-apps/api/core';
+import { formatLogArgs } from '$lib/utils/log-format';
 
 function send(level: string, ...args: unknown[]): void {
-	const msg = args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
+	const msg = formatLogArgs(args);
 
 	// Always log to browser console too (visible in Safari/Chrome DevTools)
 	switch (level) {

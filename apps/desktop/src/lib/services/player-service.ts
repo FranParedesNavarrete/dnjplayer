@@ -5,7 +5,6 @@ import {
 	getProperty,
 	observeProperties,
 	listenEvents,
-	destroy,
 	type MpvObservableProperty,
 	type MpvConfig
 } from 'tauri-plugin-libmpv-api';
@@ -66,7 +65,9 @@ import {
 	getPlaybackPosition,
 	clearPlaybackPosition
 } from '$lib/services/db-service';
+import { NavigationTracker, relativeTarget } from '$lib/utils/navigation';
 import { resolvePlayableUrl, prefetchAround, invalidate } from '$lib/services/prefetch-service';
+import { recordQueueState, markQueueFinished } from '$lib/services/queue-history-service';
 import {
 	shouldStorePosition,
 	isEffectivelyWatched,
@@ -85,7 +86,7 @@ import {
 	preferredSubtitleLang
 } from '$lib/stores/settings';
 import { activeShaderMode, shaderVariant as activeShaderVariant } from '$lib/stores/player';
-import { resolveResource, appLogDir } from '@tauri-apps/api/path';
+import { appLogDir } from '@tauri-apps/api/path';
 import { log } from '$lib/log';
 
 // Observable properties for mpv
@@ -154,6 +155,34 @@ const isWindows = navigator.platform?.toLowerCase().includes('win') ?? false;
  * - `video-sync=display-resample` (default: `audio`). Removes the periodic
  *   judder of 23.976 fps content on a 60 Hz panel by resampling audio to the
  *   real display clock instead of dropping/duplicating frames.
+ *
+ *   KEPT after a power investigation (2026-10-07) that first concluded it should
+ *   go, then found its own evidence invalid. Recorded so nobody repeats either
+ *   half. A user reported playback battery life falling from ~4h to ~1h30 after
+ *   the 1.5.0 player rework. Standalone `mpv` runs with our option set made this
+ *   look like the single cause (33.6% CPU without it, 48.2% with, 51.5% for the
+ *   full set). It does not hold: measured inside the app itself, at the same
+ *   window and with the same file, CPU was 20.4% without it and 20.7% with — and
+ *   Anime4K UL on or off was 20.4% vs 21.3%, i.e. also nothing. Every option in
+ *   this profile is within noise of every other at the app level.
+ *
+ *   So a standalone mpv process is NOT a model of this app: it lacks the real
+ *   window, the transparent-webview compositing over mpv's surface and the rest
+ *   of the process. Measure the app, not mpv. The regression is real but it is
+ *   not in these options, and finding it needs GPU/package power figures
+ *   (`powermetrics`, which needs root, or Activity Monitor's Energy tab) rather
+ *   than process CPU.
+ *
+ * - `auto-window-resize=no` (default: `yes`). mpv resizes its OWN window to the
+ *   video's dimensions whenever the resolution changes, and on macOS that window
+ *   is the video surface we position ourselves to match `.video-area`
+ *   (CLAUDE.md #2). Left on, loading a file of a different resolution shrank or
+ *   grew the surface behind our back: with `video-hole` active every ancestor is
+ *   transparent, so wherever the surface no longer covered the hole the window
+ *   showed straight through to the desktop. Reported as "small or large content
+ *   makes transparent patches, and only toggling fullscreen fixes it" — toggling
+ *   fixed it because that forces a geometry re-sync. mpv must not own this
+ *   window's size; we do.
  * - `volume-max=150` (default: `130`). The volume slider in the UI goes to 150,
  *   so today its top 13% silently does nothing. This makes the slider honest.
  *   mpv accepts 100..1000; 150 matches the UI exactly rather than inventing
@@ -169,7 +198,16 @@ const RENDER_OPTIONS = {
 	'cscale': 'spline36',
 	'deband': 'yes',
 	'video-sync': 'display-resample',
+	'auto-window-resize': 'no',
 	'volume-max': 150,
+	// Interleaved float. mpv's default for most decoders is PLANAR float, and some USB
+	// DACs (measured 2026-11-29 on a C-Media "USB Audio Device") reject that layout in
+	// CoreAudio ("unable to set the input channel layout on the audio unit", -50). mpv
+	// then silently falls back to ao=avfoundation, whose AVSampleBufferAudioRenderer
+	// keeps a hard-coded 2 s buffer (ao_avfoundation.m: device_buffer = samplerate * 2),
+	// so volume and mute took ~1-2 s to be heard. With 'float' CoreAudio opens fine.
+	// Harmless elsewhere: every AO accepts interleaved float.
+	'audio-format': 'float',
 } as const;
 
 /**
@@ -274,6 +312,94 @@ let initPromise: Promise<void> | null = null;
 // Bumped on every loadVideo(). Async track reads compare against it so a reply
 // for the previous file can't overwrite the current file's tracks.
 let loadGeneration = 0;
+
+// --- Room hooks (room-agnostic) ----------------------------------------------
+//
+// player-service knows nothing about rooms. room-service plugs in through three
+// hooks, all null/off outside a room, where every path behaves exactly as
+// before:
+//  - the playback INTERCEPTOR sees every user playback action (pause, seek,
+//    next/prev, queue jump, loading another file, the auto-play after a queue
+//    load) and may swallow it: a guest turns it into a request to the host or
+//    refuses it with a toast; a host holds the auto-play until its guests are
+//    ready. Volume, tracks, video adjustments, Anime4K and speed are never
+//    intercepted.
+//  - FOLLOWER MODE turns off auto-advance and the queue pre-open (a guest's
+//    items come from the host).
+//  - the LOAD LISTENER hears every item mpv accepts, whatever the route (the
+//    browsers, history, the queue, next/prev, auto-advance, the warm pre-open).
+// Plus the sync factor (setSyncFactor) and the bypassing seekExact()/setPause().
+
+export type PlaybackAction =
+	| { kind: 'toggle_pause' }
+	/** Absolute target (s), relative seeks already resolved. */
+	| { kind: 'seek'; posS: number }
+	| { kind: 'next' }
+	| { kind: 'prev' }
+	/** A jump to a queue index (the queue page). */
+	| { kind: 'play_at'; index: number }
+	/** loadVideo() of anything (browsers, history). */
+	| { kind: 'load' }
+	/** The automatic un-pause after a queue load / a stream retry. */
+	| { kind: 'autoplay' };
+
+/** Return true to SWALLOW the action (the interceptor handled or refused it). */
+export type PlaybackInterceptor = (action: PlaybackAction) => boolean;
+
+export interface LoadedItemEvent {
+	/** The queue item mpv just accepted (null only if the queue is inconsistent). */
+	item: PlaylistItem | null;
+	index: number;
+	/** Where the file starts (s): the resume / startAt value, null = beginning. */
+	startAt: number | null;
+}
+
+let interceptor: PlaybackInterceptor | null = null;
+let followerMode = false;
+let loadListener: ((event: LoadedItemEvent) => void) | null = null;
+/** `start` written for the file being loaded (see prepareForNextFile). */
+let lastLoadStartAt: number | null = null;
+
+/** User speed vs the room's sync factor (see setSyncFactor). */
+let userSpeed = 1;
+let syncFactor = 1;
+/** Our last few `speed` writes, to map observed values back (observedSpeedToUser). */
+const recentSpeedWrites: { effective: number; user: number }[] = [];
+
+export function setPlaybackInterceptor(fn: PlaybackInterceptor | null): void {
+	interceptor = fn;
+}
+
+/** Guest of a room: no auto-advance, no pre-open. Turning it on drops a pending pre-open. */
+export function setFollowerMode(on: boolean): void {
+	followerMode = on;
+	if (on) void cancelPreopen();
+}
+
+export function setLoadListener(fn: ((event: LoadedItemEvent) => void) | null): void {
+	loadListener = fn;
+}
+
+/**
+ * True when a room forbids starting something else right now (guest). Entry
+ * points that build a queue (browsers, history) call this BEFORE touching
+ * `playlist`: the interceptor raises the "leave the room to play" toast itself,
+ * and a refused load must not leave the clicked file in the queue, where a
+ * later stream retry would open it inside the room.
+ */
+export function isPlaybackLocked(): boolean {
+	return intercepted({ kind: 'load' });
+}
+
+function intercepted(action: PlaybackAction): boolean {
+	if (!interceptor) return false;
+	try {
+		return interceptor(action);
+	} catch (e) {
+		log.warn('[player] playback interceptor threw:', e);
+		return false;
+	}
+}
 // Watchdog timer id, so it can be cancelled on teardown or on the next file.
 
 // --- Resume position ---------------------------------------------------------
@@ -282,10 +408,10 @@ let loadGeneration = 0;
 // it survives; this section is the bridge. Everything about *which* positions
 // are worth keeping lives in utils/resume.ts, which is pure and unit tested.
 //
-// Sampling policy: every 60 s while a file is loaded, plus on every pause, on
+// Sampling policy: every 15 s (POSITION_SAVE_INTERVAL_MS) while a file is loaded, plus on every pause, on
 // stop/unload, on EOF, and before loading the next file. The periodic tick is
 // what covers the case the other hooks cannot — the app being killed, losing
-// power, or crashing — so at worst a minute of progress is lost.
+// power, or crashing — so at worst 15 s of progress is lost.
 //
 // Resume is SILENT (no "continue watching?" prompt), like Nuvio. A prompt would
 // have to be answered before every single episode of a queue, it cannot be
@@ -457,7 +583,7 @@ async function doInitPlayer(): Promise<void> {
 					if (typeof data === 'number') volume.set(data);
 					break;
 				case 'speed':
-					if (typeof data === 'number') speed.set(data);
+					if (typeof data === 'number') speed.set(observedSpeedToUser(data));
 					break;
 				case 'track-list':
 					// Ignored when the fallback strategy is active — see
@@ -526,11 +652,16 @@ async function doInitPlayer(): Promise<void> {
 						// Finished: drop any stored resume point so the next play
 						// starts over instead of jumping to the last minute.
 						void persistPlaybackPosition();
+						// A room guest follows the host's items: no auto-advance, no
+						// markQueueFinished and no fullscreen exit at the end of each
+						// episode (ROOMS.md §4.6). The host's LoadItem moves it on.
+						if (followerMode) break;
 						const items = get(playlist);
 						const idx = get(playlistIndex);
 						if (idx < items.length - 1) {
 							triggerAutoAdvance();
 						} else {
+							void markQueueFinished();
 							exitFullscreen();
 						}
 					}
@@ -552,12 +683,22 @@ async function doInitPlayer(): Promise<void> {
 			refreshSelectedTracks();
 		} else if (event.event === 'end-file' && event.reason === 'error') {
 			handleLoadError(event);
+		} else if (event.event === 'video-reconfig') {
+			// libmpv's Cocoa VO calls initApp() -> setAppIcon() on EVERY output
+			// (re)configuration (each loadfile, resolution change), not only when
+			// its window is first created, so the Dock tile flips to mpv's logo
+			// on every episode. video-reconfig is emitted right after that
+			// config, so claim the tile back here (no-op off macOS).
+			invoke('restore_app_icon').catch(() => {});
 		}
 	});
 
 	attachLanguagePreferenceWatchers();
 	attachPauseWatcher();
 }
+
+/** The queue entry mpv last accepted (what a stream retry must re-resolve). */
+let loadedItem: PlaylistItem | null = null;
 
 /** Remote path of the item we already retried once; cleared on a successful load. */
 let retriedItemPath: string | null = null;
@@ -599,8 +740,19 @@ function handleLoadError(event: { error?: number; file_error?: string }): void {
  */
 function reportLoadFailure(detail: string): void {
 	playbackError.set(detail);
-	exitFullscreen().catch((e) => log.warn('[player] Could not leave fullscreen:', e));
-	// The 60 s position tick would otherwise keep writing to SQLite for the rest
+	exitFullscreen()
+		.catch((e) => log.warn('[player] Could not leave fullscreen:', e))
+		.finally(() => {
+			// toggleFullscreen() leaves the state alone when the window change fails.
+			// Here that would strand the user (sidebar hidden, overlay unmounted, no
+			// shortcuts), so as a last resort the layout flag is reset regardless;
+			// the window may still be immersive, but the sidebar is back.
+			if (get(playerFullscreen)) {
+				log.warn('[player] Fullscreen exit failed; forcing the layout out of fullscreen');
+				playerFullscreen.set(false);
+			}
+		});
+	// The periodic position tick would otherwise keep writing to SQLite for the rest
 	// of the session, against a file that is not playing.
 	stopPositionTimer();
 	currentResumeTarget = null;
@@ -617,8 +769,9 @@ function reportLoadFailure(detail: string): void {
  * `file-loaded`, so a genuinely broken file cannot loop.
  */
 function retryWithFreshUrl(): boolean {
-	const items = get(playlist);
-	const item = items[get(playlistIndex)];
+	// The item mpv really accepted, not playlist[playlistIndex]: in a room the
+	// queue can name something mpv never opened.
+	const item = loadedItem;
 	// Local files have no URL to refresh: their path IS the URL.
 	if (!item || item.source !== 'mega') return false;
 	if (retriedItemPath === item.path) return false;
@@ -635,8 +788,10 @@ function retryWithFreshUrl(): boolean {
 	void (async () => {
 		try {
 			const url = await resolvePlayableUrl(item);
-			await loadVideo(url, item.name);
-			await setProperty('pause', 'no');
+			// Re-loading the item already playing, so the room gate (if any) must
+			// not block it; un-pausing, however, is the room's call on a guest.
+			await loadVideo(url, item.name, { bypassInterceptor: true });
+			if (!intercepted({ kind: 'autoplay' })) await setProperty('pause', 'no');
 		} catch (e) {
 			log.error('[player] Retry with a fresh WebDAV URL also failed:', e);
 			reportLoadFailure(e instanceof Error ? e.message : String(e));
@@ -645,36 +800,9 @@ function retryWithFreshUrl(): boolean {
 	return true;
 }
 
-/**
- * Destroy mpv player and clean up.
- */
-export async function destroyPlayer(): Promise<void> {
-	if (!initialized) return;
-	// Last chance to record where the user was, before mpv stops reporting it.
-	await persistPlaybackPosition();
-	stopPositionTimer();
-	currentResumeTarget = null;
-	if (unsubscribePause) {
-		unsubscribePause();
-		unsubscribePause = null;
-	}
-	if (unlistenProperties) {
-		unlistenProperties();
-		unlistenProperties = null;
-	}
-	if (unlistenEvents) {
-		unlistenEvents();
-		unlistenEvents = null;
-	}
-	// Invalidate in-flight track reads so a reply can't land on a fresh instance.
-	loadGeneration++;
-	for (const unsub of unsubscribeLangPrefs) unsub();
-	unsubscribeLangPrefs = [];
-	cancelPreopenTracking();
-	await destroy();
-	initialized = false;
-	playerActive.set(false);
-}
+// There is deliberately no destroyPlayer(): mpv is never torn down, neither on
+// navigation nor on exit. Destroying it races CoreAudio's hotplug callback and
+// SIGSEGVs (CLAUDE.md hard constraint 4); the OS reclaims it with the process.
 
 /**
  * Everything that must happen BEFORE mpv starts on a new file, shared by both
@@ -686,7 +814,7 @@ export async function destroyPlayer(): Promise<void> {
  * incoming file's key, a leaked `start`), and the warm path would have
  * reintroduced all of them by skipping loadVideo() entirely.
  */
-async function prepareForNextFile(url: string): Promise<void> {
+async function prepareForNextFile(url: string, startAt?: number | null): Promise<void> {
 	// Record where the OUTGOING file was before anything about it is reset.
 	// Auto-advance and "play the next episode" both come through here.
 	await persistPlaybackPosition();
@@ -725,12 +853,20 @@ async function prepareForNextFile(url: string): Promise<void> {
 
 	// Resume. `start` is applied by mpv while OPENING the file, so playback
 	// begins at the right place; seeking after `file-loaded` would instead cost a
-	// full re-buffer over WebDAV (CLAUDE.md #4) and download the opening bytes
+	// full re-buffer over WebDAV (see "Resume" in CLAUDE.md) and download the opening bytes
 	// for nothing. It is written on EVERY load, 'none' included, because `start`
 	// is a global option: leaving the previous file's value behind would make the
 	// next one jump too.
+	//
+	// An explicit `startAt` (a room guest joining at the room's position) wins
+	// over the stored resume point, and goes through the same `start` option for
+	// the same reason: it must be applied BEFORE loadfile, never as a seek.
 	currentResumeTarget = currentResumeKey();
-	const resumeAt = await readResumePosition(currentResumeTarget?.key);
+	const resumeAt =
+		typeof startAt === 'number' && Number.isFinite(startAt)
+			? Math.max(0, startAt)
+			: await readResumePosition(currentResumeTarget?.key);
+	lastLoadStartAt = resumeAt;
 	try {
 		await setProperty('start', resumeAt != null ? String(resumeAt) : 'none');
 	} catch (e) {
@@ -785,15 +921,36 @@ async function commitCurrentFile(url: string, title?: string): Promise<void> {
  * `loadfile … replace` also wipes mpv's other playlist entries (verified), so
  * this path cannot inherit a stale pre-open.
  */
-export async function loadVideo(url: string, title?: string): Promise<void> {
+export interface LoadVideoOptions {
+	/**
+	 * Start here (s) instead of the stored resume position. Applied through mpv's
+	 * `start` option before `loadfile`, like resume. Used by a room guest.
+	 */
+	startAt?: number | null;
+	/** Skip the playback interceptor (the caller IS the one driving playback). */
+	bypassInterceptor?: boolean;
+}
+
+/** Thrown by loadVideo() when the playback interceptor refused the load. */
+export class PlaybackBlockedError extends Error {
+	constructor() {
+		super('Playback is driven by the room host');
+		this.name = 'PlaybackBlockedError';
+	}
+}
+
+export async function loadVideo(url: string, title?: string, opts: LoadVideoOptions = {}): Promise<void> {
 	log.info('[player] loadVideo called:', { url, title, initialized, isMacOS, isWindows });
+
+	// The interceptor (room guest) has already told the user why.
+	if (!opts.bypassInterceptor && intercepted({ kind: 'load' })) throw new PlaybackBlockedError();
 
 	if (!initialized) {
 		log.info('[player] Not initialized, calling initPlayer...');
 		await initPlayer();
 	}
 
-	await prepareForNextFile(url);
+	await prepareForNextFile(url, opts.startAt);
 
 	log.info('[player] Sending loadfile command...');
 	try {
@@ -803,6 +960,7 @@ export async function loadVideo(url: string, title?: string): Promise<void> {
 		throw e;
 	}
 	log.info('[player] loadfile command succeeded');
+	onLoadAccepted();
 
 	// Start paused so the user decides when to play.
 	await setProperty('pause', 'yes');
@@ -861,6 +1019,11 @@ async function attachMpvWindow(): Promise<void> {
 			log.warn(`[player] attach attempt ${attempt}/${MAX_ATTEMPTS} failed:`, e);
 			if (attempt === MAX_ATTEMPTS) {
 				log.error('[player] Could not attach mpv window after all attempts');
+				// Persistent error, collapsed if it repeats: without the surface the
+				// user just sees a black or missing picture and no explanation.
+				notify('error', get(t)['player.error.attachFailed'], {
+					detail: e instanceof Error ? e.message : String(e)
+				});
 			}
 		}
 	}
@@ -887,7 +1050,7 @@ export async function hideMpvOverlay(): Promise<void> {
 	if (!(isMacOS || isWindows)) return;
 	mpvWindowAttached = false;
 	// The pause below persists the position; after that the periodic tick has
-	// nothing left to do and would keep writing every 60 s for the rest of the
+	// nothing left to do and would keep writing every 15 s for the rest of the
 	// session. startPositionTimer() is idempotent, so returning to the player
 	// re-arms it.
 	stopPositionTimer();
@@ -915,6 +1078,16 @@ export function showMpvOverlay(): void {
 	if (!(isMacOS || isWindows)) return;
 	if (!initialized) return;
 	mpvWindowAttached = true;
+}
+
+/**
+ * Whether the video surface is on screen (false while the user is on another
+ * page: hideMpvOverlay() paused it). A room guest uses it to not un-pause audio
+ * behind the user's back while the player is hidden.
+ */
+export function isVideoSurfaceShown(): boolean {
+	if (!(isMacOS || isWindows)) return get(playerActive);
+	return mpvWindowAttached;
 }
 
 /**
@@ -961,18 +1134,37 @@ export async function stopVideo(): Promise<void> {
 
 export async function togglePause(): Promise<void> {
 	if (!initialized) return;
+	if (intercepted({ kind: 'toggle_pause' })) return;
 	const current = await getProperty('pause', 'flag');
 	await setProperty('pause', current ? 'no' : 'yes');
 }
 
 export async function seek(seconds: number): Promise<void> {
 	if (!initialized) return;
+	if (intercepted({ kind: 'seek', posS: Math.max(0, (get(currentTime) ?? 0) + seconds) })) return;
 	await command('seek', [String(seconds), 'relative']);
 }
 
 export async function seekAbsolute(seconds: number): Promise<void> {
 	if (!initialized) return;
+	if (intercepted({ kind: 'seek', posS: Math.max(0, seconds) })) return;
 	await command('seek', [String(seconds), 'absolute']);
+}
+
+/**
+ * Frame-exact absolute seek that bypasses the interceptor. For the room sync
+ * (ROOMS.md §4.3: `absolute+exact`, so the result does not depend on each
+ * libmpv build's `hr-seek` default) and for the host applying a guest's request.
+ */
+export async function seekExact(seconds: number): Promise<void> {
+	if (!initialized) return;
+	await command('seek', [String(Math.max(0, seconds)), 'absolute+exact']);
+}
+
+/** Set the pause state directly, bypassing the interceptor. For room-service only. */
+export async function setPause(paused: boolean): Promise<void> {
+	if (!initialized) return;
+	await setProperty('pause', paused ? 'yes' : 'no');
 }
 
 export async function setVolume(val: number): Promise<void> {
@@ -980,9 +1172,60 @@ export async function setVolume(val: number): Promise<void> {
 	await setProperty('volume', val);
 }
 
+/**
+ * The USER's speed (SpeedPanel, [ ], the Space-hold boost). Never intercepted:
+ * in a room it stays local, and the sync corrects whatever drift it causes.
+ * mpv actually runs at `val × syncFactor` (see setSyncFactor).
+ */
 export async function setSpeed(val: number): Promise<void> {
 	if (!initialized) return;
-	await setProperty('speed', val);
+	userSpeed = val;
+	await writeSpeed();
+}
+
+/** The user's speed, without the room's sync factor. */
+export function getUserSpeed(): number {
+	return userSpeed;
+}
+
+/**
+ * Room sync factor (ROOMS.md §4.3): mpv runs at `userSpeed × factor`, while the
+ * `speed` store keeps showing the user's speed (SpeedPanel compares its chips
+ * with it and would otherwise light none, and the button would read "1.03x").
+ * 1 outside a room, where everything behaves exactly as before.
+ */
+export async function setSyncFactor(factor: number): Promise<void> {
+	const f = Number.isFinite(factor) && factor > 0 ? factor : 1;
+	if (f === syncFactor) return;
+	syncFactor = f;
+	if (!initialized) return;
+	await writeSpeed();
+}
+
+export function getSyncFactor(): number {
+	return syncFactor;
+}
+
+async function writeSpeed(): Promise<void> {
+	const effective = userSpeed * syncFactor;
+	recentSpeedWrites.push({ effective, user: userSpeed });
+	if (recentSpeedWrites.length > 4) recentSpeedWrites.shift();
+	await setProperty('speed', effective);
+}
+
+/**
+ * Map an observed mpv `speed` back to the user's speed. Our own writes are
+ * recognised exactly (a late event for an older factor must not be divided by
+ * the NEW factor); anything else came from outside and is taken as the new user
+ * speed, divided by the current factor and rounded to 2 decimals.
+ */
+function observedSpeedToUser(observed: number): number {
+	for (let i = recentSpeedWrites.length - 1; i >= 0; i--) {
+		const w = recentSpeedWrites[i];
+		if (Math.abs(w.effective - observed) < 1e-6) return w.user;
+	}
+	userSpeed = Math.round((observed / syncFactor) * 100) / 100;
+	return userSpeed;
 }
 
 export async function setMute(muted: boolean): Promise<void> {
@@ -1034,16 +1277,6 @@ export async function resetVideoAdjustments(): Promise<void> {
 	for (const [prop, val] of Object.entries(defaults)) {
 		await setVideoAdjustment(prop, val);
 	}
-}
-
-export function getDefaultAdjustments(): VideoAdjustments {
-	return {
-		brightness: 0,
-		contrast: 0,
-		saturation: 0,
-		gamma: 0,
-		hue: 0,
-	};
 }
 
 // --- Audio / subtitle tracks ---
@@ -1150,6 +1383,9 @@ export async function setAudioTrack(id: number | 'no'): Promise<void> {
 		log.info('[player] setAudioTrack requested', id, '-> mpv reports', get(currentAid));
 	} catch (e) {
 		log.warn('[player] Failed to set audio track:', e);
+		notify('error', get(t)['player.error.audioTrackFailed'], {
+			detail: e instanceof Error ? e.message : String(e)
+		});
 	}
 }
 
@@ -1163,6 +1399,9 @@ export async function setSubtitleTrack(id: number | 'no'): Promise<void> {
 		log.info('[player] setSubtitleTrack requested', id, '-> mpv reports', get(currentSid));
 	} catch (e) {
 		log.warn('[player] Failed to set subtitle track:', e);
+		notify('error', get(t)['player.error.subtitleTrackFailed'], {
+			detail: e instanceof Error ? e.message : String(e)
+		});
 	}
 }
 
@@ -1226,6 +1465,9 @@ export async function addExternalSubtitle(path: string): Promise<void> {
 		await refreshSelectedTracks();
 	} catch (e) {
 		log.warn('[player] Failed to add external subtitle:', e);
+		notify('error', get(t)['player.error.subtitleAddFailed'], {
+			detail: `${path}: ${e instanceof Error ? e.message : String(e)}`
+		});
 	}
 }
 
@@ -1307,12 +1549,20 @@ function getShaderFiles(mode: ShaderMode, variant: ShaderVariant): string[] {
 	return pipeline.map((s) => s.replace(/\{V\}/g, variant));
 }
 
-async function getShaderDir(): Promise<string> {
+/**
+ * Absolute path of the shader directory, or null if it cannot be found.
+ *
+ * Resolved by Rust (`shader_dir`), which is the only side that knows the real
+ * location in both a packaged bundle and a dev run, and which verifies the
+ * directory exists. See that command for why the previous
+ * `resolveResource('shaders')` was wrong in both modes.
+ */
+async function getShaderDir(): Promise<string | null> {
 	try {
-		return await resolveResource('shaders');
-	} catch {
-		// In dev mode, shaders are in the static directory served by Vite
-		return 'shaders';
+		return await invoke<string>('shader_dir');
+	} catch (e) {
+		log.error('[player] Anime4K shaders unavailable:', e);
+		return null;
 	}
 }
 
@@ -1331,6 +1581,16 @@ export async function loadShaderPreset(mode: ShaderMode, variant: ShaderVariant,
 	if (shaders.length === 0) return;
 
 	const shaderDir = await getShaderDir();
+	if (!shaderDir) {
+		// Never claim success here again. mpv accepts `glsl-shaders` paths it
+		// cannot open and only complains at render time, so a bad path used to
+		// produce a cheerful "shaders loaded" line and no upscaling whatsoever.
+		notify('error', get(t)['player.shadersMissing'], {
+			detail: 'shader_dir could not locate the bundled Anime4K .glsl files.',
+		});
+		activeShaderMode.set('off');
+		return;
+	}
 	log.info(`[player] Loading Anime4K shaders: mode=${mode}, variant=${variant}, dir=${shaderDir}`);
 
 	// Set all shaders in a single property update — no pause/resume needed.
@@ -1350,6 +1610,9 @@ export async function loadShaderPreset(mode: ShaderMode, variant: ShaderVariant,
 		}
 	} catch (e) {
 		log.warn('[player] Failed to load shaders:', e);
+		notify('error', get(t)['player.error.shaderFailed'], {
+			detail: e instanceof Error ? e.message : String(e)
+		});
 	}
 }
 
@@ -1362,6 +1625,27 @@ async function applyUserShaderPreset(): Promise<void> {
 export async function toggleFullscreen(): Promise<void> {
 	const win = getCurrentWindow();
 	const entering = !get(playerFullscreen);
+	try {
+		await applyWindowFullscreen(win, entering);
+	} catch (e) {
+		// The window did not change, so `playerFullscreen` must not either:
+		// flipping it anyway hid the sidebar around a window that was still
+		// windowed (or the reverse), with the state and the screen disagreeing.
+		log.error(`[player] fullscreen ${entering ? 'enter' : 'exit'} failed:`, e);
+		notify('error', get(t)['player.error.fullscreenFailed'], {
+			detail: e instanceof Error ? e.message : String(e)
+		});
+		return;
+	}
+	// Drives the layout: hides sidebar/chrome and fills the viewport so the video
+	// surface (which tracks the video area) covers the whole screen.
+	playerFullscreen.set(entering);
+	// mpv re-applies its own app icon whenever it rebuilds its window, which this
+	// transition can trigger, so claim the Dock tile back afterwards too.
+	invoke('restore_app_icon').catch(() => {});
+}
+
+async function applyWindowFullscreen(win: ReturnType<typeof getCurrentWindow>, entering: boolean): Promise<void> {
 	if (isMacOS) {
 		// Native fullscreen is a no-go with the child-window embedding: AppKit does
 		// move child windows into the fullscreen Space, but re-orders them ABOVE the
@@ -1385,12 +1669,6 @@ export async function toggleFullscreen(): Promise<void> {
 	} else {
 		await win.setFullscreen(entering);
 	}
-	// Drives the layout: hides sidebar/chrome and fills the viewport so the video
-	// surface (which tracks the video area) covers the whole screen.
-	playerFullscreen.set(entering);
-	// mpv re-applies its own app icon whenever it rebuilds its window, which this
-	// transition can trigger, so claim the Dock tile back afterwards too.
-	invoke('restore_app_icon').catch(() => {});
 }
 
 /** Exit fullscreen if active (e.g. when leaving the player page). */
@@ -1398,14 +1676,6 @@ export async function exitFullscreen(): Promise<void> {
 	if (get(playerFullscreen)) {
 		await toggleFullscreen();
 	}
-}
-
-export async function isFullscreen(): Promise<boolean> {
-	return get(playerFullscreen);
-}
-
-export function isPlayerInitialized(): boolean {
-	return initialized;
 }
 
 // --- Dev smoke harness ---
@@ -1489,7 +1759,7 @@ export async function cancelPreopen(): Promise<void> {
  * means the next episode starts the slow way, which is what happens today.
  */
 function maybePreopenNext(position: number | null): void {
-	if (!initialized || preopenInFlight || !get(playerActive)) return;
+	if (!initialized || preopenInFlight || followerMode || !get(playerActive)) return;
 
 	const items = get(playlist);
 	const index = get(playlistIndex);
@@ -1574,6 +1844,7 @@ async function advanceToPreopened(index: number, item: PlaylistItem): Promise<bo
 
 		await prepareForNextFile(armed.url);
 		await command('playlist-next', ['force']);
+		onLoadAccepted();
 		// Drop the entry we just left, so mpv's playlist is back to a single entry
 		// and the next pre-open starts from a known shape. Without this it grows by
 		// one per episode and `playlist-count >= 2` above stops meaning anything.
@@ -1597,26 +1868,111 @@ async function advanceToPreopened(index: number, item: PlaylistItem): Promise<bo
 // --- Playlist navigation ---
 
 let autoAdvancing = false;
+/** Set by the two load paths the moment mpv accepts a file; read by playAt() to tell a failed load from a failed follow-up. */
+let loadAccepted = false;
 
-export async function playNext(): Promise<boolean> {
-	const items = get(playlist);
-	const idx = get(playlistIndex);
-	if (idx >= items.length - 1) return false;
+/**
+ * mpv accepted a load (loadfile / playlist-next). The single point every entry
+ * path crosses -- the browsers call loadVideo() directly, queue navigation goes
+ * through playAt() -- so it is where a queue of 2+ items gets persisted.
+ */
+function onLoadAccepted(): void {
+	loadAccepted = true;
+	loadedItem = get(playlist)[get(playlistIndex)] ?? null;
+	void recordQueueState();
+	if (loadListener) {
+		const index = get(playlistIndex);
+		const event: LoadedItemEvent = {
+			item: get(playlist)[index] ?? null,
+			index,
+			startAt: lastLoadStartAt
+		};
+		try {
+			loadListener(event);
+		} catch (e) {
+			log.warn('[player] load listener threw:', e);
+		}
+	}
+}
 
-	const nextIdx = idx + 1;
-	const item = items[nextIdx];
-	playlistIndex.set(nextIdx);
+const navigation = new NavigationTracker();
+/** Tail of the load queue: loads run strictly one after another (see playAt). */
+let loadChain: Promise<void> = Promise.resolve();
+/** Queue index of the item mpv last accepted; what a failed navigation rolls back to. */
+let loadedIndex = 0;
+
+/**
+ * Move the player to queue item `target`. The single path behind next, previous
+ * and "play this one" in the queue page.
+ *
+ * `playlistIndex` is committed only once there is something to load: the URL is
+ * resolved FIRST (that is the step that fails when MEGAcmd is down). If the load
+ * itself fails the index goes back to the item mpv still has; but once mpv has
+ * accepted the file (`loadfile` / `playlist-next` succeeded) the index stays on
+ * it and a later hiccup (un-pausing) is only reported.
+ *
+ * Concurrency (see utils/navigation.ts): the latest call wins. Resolving a Mega
+ * URL is slow enough for n/n/n or an EOF auto-advance to overlap, so a call that
+ * has been superseded neither loads, nor rolls back, nor reports; and loads are
+ * serialized so two never interleave their `prepareForNextFile` steps.
+ *
+ * Returns true on success. On failure the user has already been told, so
+ * callers only need to skip their own follow-up (e.g. navigating to /player).
+ */
+export async function playAt(target: number): Promise<boolean> {
+	const item = get(playlist)[target];
+	if (!item) return false;
+	if (intercepted({ kind: 'play_at', index: target })) return false;
+
+	if (!navigation.inFlight) loadedIndex = get(playlistIndex);
+	const token = navigation.begin(target);
+	const predecessor = loadChain;
+	let release: () => void = () => {};
+	loadChain = new Promise<void>((resolve) => {
+		release = resolve;
+	});
 
 	try {
-		// Warm path first: if this item is the one mpv has already opened, moving to
-		// it is effectively instant (0.01 s measured) instead of a cold three-round-
-		// trip open. Falls through to the cold path on any doubt.
-		if (!(await advanceToPreopened(nextIdx, item))) {
-			const url = await resolvePlayableUrl(item);
-			await loadVideo(url, item.name);
+		const url = await resolvePlayableUrl(item);
+		await predecessor;
+		if (!navigation.isLatest(token)) return false; // superseded: a newer call loads instead
+
+		// loadVideo() derives the resume key from `playlistIndex`, so it has to be
+		// in place before the load starts (see currentResumeKey).
+		playlistIndex.set(target);
+		loadAccepted = false;
+		try {
+			// Warm path first: if this item is the one mpv has already opened,
+			// moving to it is effectively instant (0.01 s measured) instead of a
+			// cold three-round-trip open. Falls through to the cold path on any doubt.
+			if (!(await advanceToPreopened(target, item))) {
+				await loadVideo(url, item.name);
+			}
+		} catch (e) {
+			if (loadAccepted) {
+				// mpv is already on the target: keep the index, tell the user.
+				loadedIndex = target;
+			} else {
+				// mpv kept playing whatever it had: put the queue back in step with it.
+				playlistIndex.set(loadedIndex);
+				currentResumeTarget = currentResumeKey();
+			}
+			throw e;
 		}
-		await setProperty('pause', 'no');
-		prefetchAround(nextIdx);
+		loadedIndex = target;
+		try {
+			// A room host holds the start until its guests are ready (ROOMS.md
+			// §3.3): the interceptor swallows the auto-play and room-service
+			// un-pauses at the scheduled instant instead.
+			if (!intercepted({ kind: 'autoplay' })) await setProperty('pause', 'no');
+		} catch (e) {
+			log.warn('[player] Could not start playback after loading:', e);
+			notify('error', get(t)['player.error.loadFailed'], {
+				detail: `${item.name}: ${e instanceof Error ? e.message : String(e)}`,
+				persistent: true
+			});
+		}
+		prefetchAround(target);
 		// Must go through toDbKey: a bare path is read back as a Mega path, which
 		// would hide the "watched" badge for local files and make the history row
 		// try to resolve a WebDAV URL for a local path.
@@ -1625,38 +1981,43 @@ export async function playNext(): Promise<boolean> {
 		);
 		return true;
 	} catch (e) {
-		log.error('[player] playNext failed:', e);
+		if (!navigation.isLatest(token)) return false;
+		log.error(`[player] playAt(${target}) failed:`, e);
+		notify('error', get(t)['player.error.loadFailed'], {
+			detail: `${item.name}: ${e instanceof Error ? e.message : String(e)}`,
+			persistent: true
+		});
 		return false;
+	} finally {
+		navigation.finish(token);
+		release();
 	}
+}
+
+export async function playNext(): Promise<boolean> {
+	if (intercepted({ kind: 'next' })) return false;
+	const target = relativeTarget(navigation.baseIndex(get(playlistIndex)), 1, get(playlist).length);
+	return target === null ? false : playAt(target);
 }
 
 export async function playPrev(): Promise<boolean> {
-	const items = get(playlist);
-	const idx = get(playlistIndex);
-	if (idx <= 0) return false;
-
-	const prevIdx = idx - 1;
-	const item = items[prevIdx];
-	playlistIndex.set(prevIdx);
-
-	try {
-		const url = await resolvePlayableUrl(item);
-		await loadVideo(url, item.name);
-		await setProperty('pause', 'no');
-		prefetchAround(prevIdx);
-		markWatched(toDbKey(item.source, item.path), item.name).catch((e) =>
-			log.warn('[player] Failed to mark watched:', e)
-		);
-		return true;
-	} catch (e) {
-		log.error('[player] playPrev failed:', e);
-		return false;
-	}
+	if (intercepted({ kind: 'prev' })) return false;
+	const target = relativeTarget(navigation.baseIndex(get(playlistIndex)), -1, get(playlist).length);
+	return target === null ? false : playAt(target);
 }
 
-/** Advance to the next item once, guarded against re-entry. */
+/**
+ * Advance to the next item once, guarded against re-entry.
+ *
+ * The ONLY trigger is mpv's `eof-reached` (see the observer in doInitPlayer):
+ * `keep-open=always` parks mpv at EOF even with a pre-opened next entry, so the
+ * signal is reliable. A former "time-pos >= duration - 1" fallback advanced
+ * whenever the user paused or seeked within a second of the end, so it is gone.
+ */
 function triggerAutoAdvance(): void {
-	if (autoAdvancing) return;
+	// A navigation already under way (the user pressed next) owns the queue:
+	// advancing again would skip an episode.
+	if (autoAdvancing || navigation.inFlight) return;
 	const items = get(playlist);
 	const idx = get(playlistIndex);
 	if (idx >= items.length - 1) return; // nothing to advance to
@@ -1664,12 +2025,4 @@ function triggerAutoAdvance(): void {
 	playNext().finally(() => {
 		autoAdvancing = false;
 	});
-}
-
-export function checkAutoAdvance(timePos: number | null, dur: number | null): void {
-	if (!timePos || !dur || dur <= 5) return;
-	// Fallback heuristic; the primary trigger is mpv's eof-reached property.
-	if (timePos >= dur - 1) {
-		triggerAutoAdvance();
-	}
 }

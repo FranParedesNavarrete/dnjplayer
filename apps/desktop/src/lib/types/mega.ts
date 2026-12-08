@@ -15,11 +15,6 @@ export interface FsEntry {
 /** @deprecated Alias kept for existing callers; prefer {@link FsEntry}. */
 export type MegaEntry = FsEntry;
 
-export interface MegaUser {
-	email: string;
-	name: string;
-}
-
 export interface MegaStatus {
 	installed: boolean;
 	server_running: boolean;

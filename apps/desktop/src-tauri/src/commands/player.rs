@@ -10,19 +10,19 @@ pub fn js_log(level: String, msg: String) {
     }
 }
 
-/// Native glue for embedding libmpv's video output inside the Tauri window.
-///
-/// - macOS: mpv (0.40+) IGNORES `wid`: its Swift backend (`video/out/mac/common.swift`)
-///   always creates its own NSWindow, and the old OpenGL `cocoa` context that honoured
-///   `wid` was removed. So we take mpv's window (from the `window-id` property), make
-///   it borderless and attach it as a child window ordered BELOW the Tauri window.
-///   The Tauri window is transparent and the DOM stops painting under the video area
-///   (`html.video-hole`, see app.css), so the video shows through and DOM elements can
-///   be drawn on top of it. `resize_mpv_window` moves the child to track `.video-area`.
-///   Everything that touches AppKit is dispatched to the main thread.
-/// - Windows: mpv's own window is re-parented as a child of the Tauri window via Win32
-///   (`SetParent`). It sits ON TOP of the webview, so DOM cannot overlap the video there.
-/// - Linux: tauri-plugin-libmpv handles embedding via --wid natively.
+// Native glue for embedding libmpv's video output inside the Tauri window.
+//
+// - macOS: mpv (0.40+) IGNORES `wid`: its Swift backend (`video/out/mac/common.swift`)
+//   always creates its own NSWindow, and the old OpenGL `cocoa` context that honoured
+//   `wid` was removed. So we take mpv's window (from the `window-id` property), make
+//   it borderless and attach it as a child window ordered BELOW the Tauri window.
+//   The Tauri window is transparent and the DOM stops painting under the video area
+//   (`html.video-hole`, see app.css), so the video shows through and DOM elements can
+//   be drawn on top of it. `resize_mpv_window` moves the child to track `.video-area`.
+//   Everything that touches AppKit is dispatched to the main thread.
+// - Windows: mpv's own window is re-parented as a child of the Tauri window via Win32
+//   (`SetParent`) and sent to `HWND_BOTTOM`, i.e. BELOW the transparent WebView2, like macOS.
+// - Linux: tauri-plugin-libmpv handles embedding via --wid natively.
 
 /// Debug harness: absolute path of a file the player page should load on mount,
 /// taken from the `DNJ_SMOKE_PLAY` environment variable. Always `None` in release
@@ -60,9 +60,8 @@ pub async fn attach_mpv_to_window(
         })
         .map_err(|e| format!("Failed to dispatch to main thread: {}", e))?;
 
-        return rx
-            .recv()
-            .map_err(|e| format!("Channel receive error: {}", e))?;
+        rx.recv()
+            .map_err(|e| format!("Channel receive error: {}", e))?
     }
 
     #[cfg(target_os = "windows")]
@@ -73,8 +72,9 @@ pub async fn attach_mpv_to_window(
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos,
             GWL_EXSTYLE, GWL_STYLE,
-            HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_HIDEWINDOW,
-            WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
+            HWND_BOTTOM, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_HIDEWINDOW,
+            SWP_NOMOVE, SWP_NOSIZE,
+            WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
             WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
         };
 
@@ -96,10 +96,41 @@ pub async fn attach_mpv_to_window(
             _ => return Err("Not running on Windows".into()),
         };
 
+        // The frontend attaches twice on purpose (see attachMpvWindow: newer mpv
+        // needs a second SetParent to settle). The second call must NOT reset
+        // the geometry: by then the player page has already positioned and shown
+        // the surface, and hiding it again at 1x1 leaves the transparent video
+        // hole with nothing behind it — the desktop shows through the app until
+        // some unrelated layout change happens to trigger another sync.
+        let state = app.state::<crate::MpvWindowState>();
+        let already_attached =
+            *state.hwnd.lock().map_err(|e| e.to_string())? == Some(mpv_window_ptr as isize);
+
+        if already_attached {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetParent(mpv_hwnd, tauri_hwnd);
+                let _ = SetWindowPos(
+                    mpv_hwnd,
+                    HWND_BOTTOM,
+                    0, 0, 0, 0,
+                    SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            return Ok(());
+        }
+
         unsafe {
-            // Set mpv as a child window of Tauri's main window
+            // Set mpv as a child window of Tauri's main window.
+            //
+            // NO WS_CLIPSIBLINGS, and that is load-bearing: the video sits BELOW
+            // the WebView2 child window, which covers the whole client area. With
+            // WS_CLIPSIBLINGS Windows removes every pixel a higher sibling
+            // overlaps from this window's visible region — i.e. all of them — so
+            // nothing of the video is composed and the transparent webview shows
+            // the desktop instead (verified: clearing this one bit on a live
+            // window made the picture appear).
             SetWindowLongPtrW(mpv_hwnd, GWL_STYLE,
-                (WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0 as isize
+                (WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN).0 as isize
             );
 
             // Set extended styles: tool window (no taskbar), no-activate, transparent to mouse
@@ -111,19 +142,26 @@ pub async fn attach_mpv_to_window(
             let _ = windows::Win32::UI::WindowsAndMessaging::SetParent(mpv_hwnd, tauri_hwnd);
 
             // Start HIDDEN at 1x1 (like macOS). resize_mpv_window will show and
-            // position it over the video area once the player page mounts.
+            // position it under the video area once the player page mounts.
             // Filling the whole client area + showing here covered the entire app
             // in black while the stream loaded — looked like the app was broken.
+            //
+            // HWND_BOTTOM: the video goes to the bottom of the sibling z-order,
+            // i.e. BELOW the WebView2 child window. The webview is transparent
+            // (`transparent: true` + `html.video-hole`), so the picture shows
+            // through the video area while the DOM paints — and gets the mouse —
+            // above it. This is the Windows counterpart of the macOS
+            // `NSWindowBelow` child window, and it is what lets the player chrome
+            // float over the video (`chromeMode === 'over'`).
             let _ = SetWindowPos(
                 mpv_hwnd,
-                HWND_TOP,
+                HWND_BOTTOM,
                 0, 0, 1, 1,
                 SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_HIDEWINDOW,
             );
         }
 
         // Store the mpv HWND for later resize calls
-        let state = app.state::<crate::MpvWindowState>();
         *state.hwnd.lock().map_err(|e| e.to_string())? = Some(mpv_window_ptr as isize);
 
         Ok(())
@@ -149,13 +187,27 @@ fn do_attach_mpv_macos(app: tauri::AppHandle, mpv_window_ptr: i64) -> Result<(),
 
     let tauri_ns_window = tauri_ns_window(&app)?;
 
-    // Get mpv's NSWindow from the raw pointer
+    // The pointer comes from the webview (an arbitrary i64 as far as Rust can
+    // tell), and `Retained::retain` on a bogus address is undefined behaviour.
+    // So never dereference it until it has been matched, by address only,
+    // against the windows AppKit itself says this process owns. The Tauri window
+    // is excluded: parenting it to itself would be a bug at best.
+    let mtm = objc2_foundation::MainThreadMarker::new().ok_or("not on the main thread")?;
+    let tauri_addr = Retained::as_ptr(&tauri_ns_window) as isize;
+    let known = objc2_app_kit::NSApplication::sharedApplication(mtm)
+        .windows()
+        .iter()
+        .any(|w| Retained::as_ptr(&w) as isize == mpv_window_ptr as isize);
+    if mpv_window_ptr == 0 || mpv_window_ptr as isize == tauri_addr || !known {
+        return Err(format!(
+            "window pointer {:#x} is not one of this application's windows",
+            mpv_window_ptr
+        ));
+    }
+
+    // Get mpv's NSWindow from the (now validated) raw pointer
     let mpv_ns_window: Retained<NSWindow> = unsafe {
-        let ptr = mpv_window_ptr as *mut NSWindow;
-        if ptr.is_null() {
-            return Err("mpv window pointer is null".into());
-        }
-        Retained::retain(ptr).ok_or("Failed to retain mpv NSWindow")?
+        Retained::retain(mpv_window_ptr as *mut NSWindow).ok_or("Failed to retain mpv NSWindow")?
     };
 
     // Borderless, no shadow: it must look like part of our window, not a window.
@@ -164,9 +216,30 @@ fn do_attach_mpv_macos(app: tauri::AppHandle, mpv_window_ptr: i64) -> Result<(),
     // It sits below the webview so it never gets the mouse anyway; be explicit so
     // AppKit never routes a click to it should the ordering ever flip.
     mpv_ns_window.setIgnoresMouseEvents(true);
+    // Keep it out of the Window menu and the Dock menu's window list, where it
+    // showed up as a separate "<file> - mpv" entry.
+    mpv_ns_window.setExcludedFromWindowsMenu(true);
     let state = app.state::<crate::MpvWindowState>();
     let mut slot = state.mac_mpv_window.lock().map_err(|e| e.to_string())?;
     let already_attached = *slot == Some(mpv_window_ptr as isize);
+
+    // A DIFFERENT window than the one we hold means mpv rebuilt its window. The
+    // old one would otherwise stay parented (and retained) forever, drawing a
+    // stale surface under the UI: detach it, hide it and drop our retain.
+    if let Some(old) = *slot {
+        if old != mpv_window_ptr as isize {
+            // SAFETY: `old` was retained by us in an earlier attach and never
+            // released, so it is still a live NSWindow; main thread.
+            let old_window: Retained<NSWindow> =
+                unsafe { Retained::from_raw(old as *mut NSWindow) }
+                    .ok_or("stored mpv window pointer was null")?;
+            tauri_ns_window.removeChildWindow(&old_window);
+            old_window.orderOut(None);
+            drop(old_window); // balances our retain
+            *slot = None;
+            log::info!("[player] released the previous mpv window");
+        }
+    }
 
     if !already_attached {
         // Fully transparent until the first resize positions it over the video
@@ -197,6 +270,10 @@ fn do_attach_mpv_macos(app: tauri::AppHandle, mpv_window_ptr: i64) -> Result<(),
         let _ = Retained::into_raw(mpv_ns_window);
         *slot = Some(mpv_window_ptr as isize);
     }
+    drop(slot);
+
+    // mpv has just brought its window up and, with it, its own Dock icon.
+    ensure_app_icon(&app);
 
     Ok(())
 }
@@ -207,14 +284,20 @@ fn do_attach_mpv_macos(app: tauri::AppHandle, mpv_window_ptr: i64) -> Result<(),
 pub async fn hide_mpv_window(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let Some(ptr) = mac_mpv_window_ptr(&app)? else {
+        if mac_mpv_window_ptr(&app)?.is_none() {
             return Ok(()); // never attached: nothing to hide
-        };
+        }
         // Fire-and-forget: the caller doesn't need the result, and blocking a tokio
         // worker on the main thread here caused stalls in the previous design.
+        // The pointer is read INSIDE the closure: a re-attach (which releases the
+        // previous window) also runs on the main thread, so the slot cannot change
+        // between reading it and using it.
+        let app_handle = app.clone();
         app.run_on_main_thread(move || {
-            let win = unsafe { mac_mpv_window_ref(ptr) };
-            win.setAlphaValue(0.0);
+            if let Ok(Some(ptr)) = mac_mpv_window_ptr(&app_handle) {
+                let win = unsafe { mac_mpv_window_ref(ptr) };
+                win.setAlphaValue(0.0);
+            }
         })
         .map_err(|e| format!("Failed to dispatch to main thread: {}", e))?;
         Ok(())
@@ -255,11 +338,16 @@ pub async fn resize_mpv_window(
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let ptr = mac_mpv_window_ptr(&app)?.ok_or("mpv window not attached")?;
-        // Fire-and-forget (see hide_mpv_window). Layout events can arrive in bursts
-        // during a window resize; the main thread applies them in order.
+        // Off-thread check only for the error contract; the pointer used is the
+        // one read inside the closure (see hide_mpv_window).
+        mac_mpv_window_ptr(&app)?.ok_or("mpv window not attached")?;
+        // Fire-and-forget. Layout events can arrive in bursts during a window
+        // resize; the main thread applies them in order.
         let app_handle = app.clone();
         app.run_on_main_thread(move || {
+            let Ok(Some(ptr)) = mac_mpv_window_ptr(&app_handle) else {
+                return; // detached meanwhile
+            };
             if let Err(e) = do_resize_mpv_macos(&app_handle, ptr, x, y, width, height) {
                 log::warn!("[player] resize failed: {}", e);
             }
@@ -273,7 +361,7 @@ pub async fn resize_mpv_window(
         use tauri::Manager;
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, ShowWindow, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNA,
+            SetWindowPos, ShowWindow, HWND_BOTTOM, SWP_NOACTIVATE, SW_SHOWNA,
         };
 
         let state = app.state::<crate::MpvWindowState>();
@@ -292,14 +380,17 @@ pub async fn resize_mpv_window(
             // Re-show the window in case it was hidden (SW_HIDE) when navigating
             // away. SW_SHOWNA = show without stealing activation/focus.
             let _ = ShowWindow(mpv_hwnd, SW_SHOWNA);
+            // HWND_BOTTOM on every sync, not only at attach: re-showing the
+            // child must never lift the video back above the webview, where it
+            // would cover the controls.
             let _ = SetWindowPos(
                 mpv_hwnd,
-                HWND_TOP,
+                HWND_BOTTOM,
                 (x * scale) as i32,
                 (y * scale) as i32,
                 (width * scale) as i32,
                 (height * scale) as i32,
-                SWP_NOACTIVATE | SWP_NOZORDER,
+                SWP_NOACTIVATE,
             );
         }
 
@@ -313,35 +404,202 @@ pub async fn resize_mpv_window(
     }
 }
 
+/// Absolute path of the bundled Anime4K shader directory.
+///
+/// Resolved here rather than in the frontend because Rust is the only side that
+/// knows where the files actually are in BOTH modes, and because this is the only
+/// place that can cheaply check they exist.
+///
+/// It had been `resolveResource('shaders')`, which was wrong in both:
+///   - packaged: `bundle.resources` listed `../static/shaders/**/*`, and Tauri
+///     escapes a path that climbs out of the project root, so the files land in
+///     `Resources/_up_/static/shaders/` while that call returns
+///     `Resources/shaders`;
+///   - dev: the fallback was the relative string `"shaders"`, which mpv resolved
+///     against its working directory — `src-tauri/target/debug/shaders`.
+/// Neither path existed, and `setProperty('glsl-shaders', …)` accepts paths it
+/// never opens, so mpv only failed later at render time while the app logged
+/// "Anime4K shaders loaded". The feature was silently dead in every build, which
+/// is exactly how a user came to notice that disabling Anime4K changed nothing at
+/// all about performance.
+///
+/// Returning `Err` when nothing is found is the point: the caller surfaces it
+/// instead of pretending.
+#[tauri::command]
+pub fn shader_dir(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri::Manager;
+
+    let mut tried: Vec<String> = Vec::new();
+
+    // Packaged: `bundle.resources` maps the shaders to `Resources/shaders`.
+    if let Ok(resources) = app.path().resource_dir() {
+        let candidate = resources.join("shaders");
+        if candidate.is_dir() {
+            return Ok(candidate.to_string_lossy().into_owned());
+        }
+        tried.push(candidate.to_string_lossy().into_owned());
+    }
+
+    // Dev: no bundle, but the repo is right there. Baked in at compile time, so
+    // it simply fails over in a release build where it does not exist.
+    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../static/shaders");
+    if dev.is_dir() {
+        return Ok(dev.to_string_lossy().into_owned());
+    }
+    tried.push(dev.to_string_lossy().into_owned());
+
+    Err(format!("Anime4K shaders not found. Tried: {}", tried.join(", ")))
+}
+
 /// macOS: put our own icon back in the Dock.
 ///
 /// libmpv's Cocoa backend calls `NSApplication.setApplicationIconImage` with mpv's
-/// own logo when it brings up its window. That property is per-PROCESS, not per
-/// window, so the Dock tile for dnjplayer turns into mpv's. Passing `None` clears
-/// the override and AppKit falls back to the icon in the bundle's Info.plist.
+/// own logo when it brings up (or rebuilds) its window. That property is per-PROCESS,
+/// so the Dock tile of dnjplayer turns into mpv's. Passing `None` is NOT a fix: it
+/// falls back to the bundle icon, and under `tauri dev` there is no bundle, so the
+/// Dock shows the generic executable ("exec") icon. So we always set an explicit
+/// image built from `icons/icon.png` embedded in the binary. Packaged builds use
+/// `None` (bundle .icns) instead. See `ensure_app_icon` for the self-healing watcher.
 ///
-/// Called after the surface is attached and after every full-screen toggle, because
-/// mpv re-applies it whenever it rebuilds its window rather than only once.
+/// The frontend still calls this after attach / fullscreen; Rust also does it by
+/// itself, so the calls are belt and braces.
 #[tauri::command]
 pub fn restore_app_icon(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         // AppKit, so main thread. Fire-and-forget: the Dock tile is cosmetic and
         // never worth blocking a caller or failing a playback path over.
-        app.run_on_main_thread(|| {
-            use objc2_app_kit::NSApplication;
-            use objc2_foundation::MainThreadMarker;
-
-            if let Some(mtm) = MainThreadMarker::new() {
-                let ns_app = NSApplication::sharedApplication(mtm);
-                unsafe { ns_app.setApplicationIconImage(None) };
-            }
-        })
-        .map_err(|e| format!("Failed to dispatch to main thread: {}", e))?;
+        ensure_app_icon(&app);
     }
     #[cfg(not(target_os = "macos"))]
     let _ = app;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+const APP_ICON_PNG: &[u8] = include_bytes!("../../icons/icon.png");
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Main thread only (NSImage is not Send). `ours` is the image we set, kept
+    /// alive; `applied` is what `applicationIconImage()` returned right after the
+    /// set. AppKit stores a COPY, so identity must be compared against `applied`,
+    /// never against `ours`.
+    static APP_ICON: std::cell::RefCell<AppIconState> =
+        const { std::cell::RefCell::new(AppIconState { ours: None, applied: None }) };
+}
+
+#[cfg(target_os = "macos")]
+struct AppIconState {
+    ours: Option<objc2::rc::Retained<objc2_app_kit::NSImage>>,
+    applied: Option<objc2::rc::Retained<objc2_app_kit::NSImage>>,
+}
+
+/// Running from a .app bundle (packaged) as opposed to a bare binary (`tauri dev`).
+#[cfg(target_os = "macos")]
+fn is_bundled() -> bool {
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
+        .unwrap_or(false)
+}
+
+/// Make sure the Dock shows our icon. Main thread. Returns true if it had to change
+/// it (i.e. mpv had replaced it).
+///
+/// Packaged: reset to the bundle icon (`None`), which keeps the system styling and
+/// the full .icns resolution. Dev: there is no bundle, `None` would give the generic
+/// exec icon, so set the embedded PNG instead.
+#[cfg(target_os = "macos")]
+fn apply_app_icon() -> bool {
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSData};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let ns_app = NSApplication::sharedApplication(mtm);
+    APP_ICON.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let first = st.applied.is_none();
+        let current = ns_app.applicationIconImage();
+        if let (Some(cur), Some(applied)) = (current.as_ref(), st.applied.as_ref()) {
+            if Retained::as_ptr(cur) == Retained::as_ptr(applied) {
+                return false;
+            }
+        }
+        if is_bundled() {
+            unsafe { ns_app.setApplicationIconImage(None) };
+        } else {
+            if st.ours.is_none() {
+                let data = NSData::with_bytes(APP_ICON_PNG);
+                st.ours = NSImage::initWithData(mtm.alloc::<NSImage>(), &data);
+                if st.ours.is_none() {
+                    log::warn!("[player] could not decode the embedded app icon");
+                    return false;
+                }
+            }
+            unsafe { ns_app.setApplicationIconImage(st.ours.as_deref()) };
+        }
+        st.applied = ns_app.applicationIconImage();
+        // The very first call only establishes the baseline: nothing was "stolen".
+        !first
+    })
+}
+
+/// Restore our Dock icon now and keep watching it for a few seconds.
+///
+/// mpv re-applies its logo whenever it rebuilds its window, at moments we cannot
+/// observe (no notification exists for `applicationIconImage`), and sometimes after
+/// a one-shot restore. Each call re-arms a ~5 s window during which a thread asks
+/// the main thread every 400 ms to compare and re-set if needed; then the thread
+/// exits, so an idle app does not wake the main run loop. Re-arming while a window
+/// is active extends it and does not spawn a second thread.
+#[cfg(target_os = "macos")]
+pub(crate) fn ensure_app_icon(app: &tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    const WATCH_MS: u64 = 5_000;
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = *EPOCH.get_or_init(Instant::now);
+    let now_ms = move || epoch.elapsed().as_millis() as u64;
+
+    DEADLINE_MS.store(now_ms() + WATCH_MS, Ordering::SeqCst);
+    let _ = app.run_on_main_thread(|| {
+        apply_app_icon();
+    });
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(400));
+        if now_ms() >= DEADLINE_MS.load(Ordering::SeqCst) {
+            RUNNING.store(false, Ordering::SeqCst);
+            // Re-armed between the check and the store: take the slot back.
+            if now_ms() < DEADLINE_MS.load(Ordering::SeqCst)
+                && !RUNNING.swap(true, Ordering::SeqCst)
+            {
+                continue;
+            }
+            break;
+        }
+        if app
+            .run_on_main_thread(|| {
+                if apply_app_icon() {
+                    log::info!("[player] Dock icon was replaced; restored ours");
+                }
+            })
+            .is_err()
+        {
+            RUNNING.store(false, Ordering::SeqCst);
+            break; // event loop gone: app is exiting
+        }
+    });
 }
 
 /// macOS: take native full screen off the table.
@@ -418,8 +676,11 @@ fn mac_mpv_window_ptr(app: &tauri::AppHandle) -> Result<Option<isize>, String> {
 
 /// Turn the stored pointer back into a window reference.
 ///
-/// SAFETY: the pointer was retained in `do_attach_mpv_macos` and is never released,
-/// so it stays valid while stored. Must only be called on the main thread.
+/// SAFETY: the pointer was retained in `do_attach_mpv_macos`, which releases it
+/// only when a different window replaces it, and does so ON THE MAIN THREAD while
+/// clearing the slot. So `ptr` is valid only if it was read from the slot on the
+/// main thread and is used in that same main-thread turn: never carry it across
+/// `run_on_main_thread` (read the slot inside the closure) or store it elsewhere.
 #[cfg(target_os = "macos")]
 unsafe fn mac_mpv_window_ref<'a>(ptr: isize) -> &'a objc2_app_kit::NSWindow {
     &*(ptr as *const objc2_app_kit::NSWindow)

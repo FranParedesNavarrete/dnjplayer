@@ -1,0 +1,8 @@
+# Pinned so every machine (both Macs, Windows, CI) builds with the same compiler.
+# Rust >= 1.100 is required on macOS 27: with 1.94 the new linker (ld-27106) produced
+# release proc-macro dylibs that fail to load ("mis-aligned LINKEDIT string pool").
+# Bump deliberately, then run the full gate and a `pnpm tauri build`.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

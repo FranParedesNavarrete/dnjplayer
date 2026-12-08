@@ -578,3 +578,153 @@ fn collect_roots() -> Vec<LocalRoot> {
 
     roots
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, kind: &str) -> FsEntry {
+        FsEntry {
+            name: name.to_string(),
+            path: format!("/x/{}", name),
+            size: String::new(),
+            entry_type: kind.to_string(),
+        }
+    }
+
+    fn names(entries: &[FsEntry]) -> Vec<&str> {
+        entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    /// A throwaway directory under the system temp dir, removed on drop.
+    struct TempTree(PathBuf);
+
+    impl TempTree {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "dnjplayer-test-{}-{}-{:?}",
+                label,
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempTree(dir)
+        }
+
+        fn touch(&self, rel: &str) {
+            let path = self.0.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"x").unwrap();
+        }
+
+        fn root(&self) -> String {
+            self.0.to_string_lossy().to_string()
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn natural_cmp_orders_digit_runs_numerically() {
+        assert_eq!(natural_cmp("Ep 2", "Ep 10"), Ordering::Less);
+        assert_eq!(natural_cmp("Ep 10", "Ep 2"), Ordering::Greater);
+        assert_eq!(natural_cmp("a1b2", "a1b10"), Ordering::Less);
+    }
+
+    #[test]
+    fn natural_cmp_ignores_case_and_leading_zeros() {
+        assert_eq!(natural_cmp("ABC", "abc"), Ordering::Equal);
+        assert_eq!(natural_cmp("ep01", "ep1"), Ordering::Equal);
+        assert_eq!(natural_cmp("ep002", "ep10"), Ordering::Less);
+    }
+
+    #[test]
+    fn natural_cmp_handles_runs_longer_than_u64_and_prefixes() {
+        let big = "9".repeat(40);
+        let bigger = format!("1{}", "0".repeat(40));
+        assert_eq!(natural_cmp(&big, &bigger), Ordering::Less);
+        assert_eq!(natural_cmp("ep", "ep1"), Ordering::Less);
+        assert_eq!(natural_cmp("", ""), Ordering::Equal);
+    }
+
+    #[test]
+    fn sort_entries_puts_folders_first_then_natural_order() {
+        let mut v = vec![
+            entry("ep10.mkv", "file"),
+            entry("Zeta", "folder"),
+            entry("ep2.mkv", "file"),
+            entry("alpha", "folder"),
+        ];
+        sort_entries(&mut v);
+        assert_eq!(names(&v), ["alpha", "Zeta", "ep2.mkv", "ep10.mkv"]);
+    }
+
+    #[test]
+    fn sort_entries_is_deterministic_for_case_only_differences() {
+        let mut a = vec![entry("b", "file"), entry("B", "file")];
+        let mut b = vec![entry("B", "file"), entry("b", "file")];
+        sort_entries(&mut a);
+        sort_entries(&mut b);
+        assert_eq!(names(&a), names(&b));
+    }
+
+    #[test]
+    fn is_video_matches_known_extensions_case_insensitively() {
+        assert!(is_video("a.MKV"));
+        assert!(is_video("a.mp4"));
+        assert!(!is_video("a.srt"));
+        assert!(!is_video("mkv"));
+    }
+
+    #[test]
+    fn search_ignores_blank_queries() {
+        let tree = TempTree::new("blank");
+        tree.touch("a.mkv");
+        assert!(search_blocking("   ".into(), vec![tree.root()]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_returns_matching_videos_and_folders_only() {
+        let tree = TempTree::new("kinds");
+        tree.touch("show/hit one.mkv");
+        tree.touch("show/hit notes.txt");
+        tree.touch("hit folder/other.mkv");
+        let found = search_blocking("HIT".into(), vec![tree.root()]).unwrap();
+        assert_eq!(names(&found), ["hit folder", "hit one.mkv"]);
+    }
+
+    #[test]
+    fn search_stops_at_the_depth_cap() {
+        let tree = TempTree::new("depth");
+        // Folders at depth 1..=3 are walked, so a file inside the third is found;
+        // one more level down is past SEARCH_MAX_DEPTH.
+        tree.touch("a/b/c/deep_in_c.mkv");
+        tree.touch("a/b/c/d/deep_in_d.mkv");
+        let found = search_blocking("deep".into(), vec![tree.root()]).unwrap();
+        assert_eq!(names(&found), ["deep_in_c.mkv"]);
+    }
+
+    #[test]
+    fn search_caps_the_number_of_results() {
+        let tree = TempTree::new("cap");
+        for i in 0..(SEARCH_MAX_RESULTS + 25) {
+            tree.touch(&format!("many_{:04}.mkv", i));
+        }
+        let found = search_blocking("many".into(), vec![tree.root()]).unwrap();
+        assert_eq!(found.len(), SEARCH_MAX_RESULTS);
+    }
+
+    #[test]
+    fn search_dedupes_results_reachable_from_overlapping_roots() {
+        let tree = TempTree::new("dedupe");
+        tree.touch("inner/dup.mkv");
+        let inner = tree.0.join("inner").to_string_lossy().to_string();
+        let found = search_blocking("dup".into(), vec![tree.root(), inner]).unwrap();
+        assert_eq!(found.len(), 1);
+    }
+}

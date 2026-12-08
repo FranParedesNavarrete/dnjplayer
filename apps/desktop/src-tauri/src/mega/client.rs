@@ -64,7 +64,7 @@ fn binary_candidates(binary: &str) -> Vec<String> {
 /// All commands have a 60-second timeout to prevent infinite hangs.
 pub fn exec(args: &[&str]) -> Result<String, String> {
     exec_inner(args, false).map_err(|e| match e {
-        ExecError::Failed(msg) => msg,
+        ExecError::Failed(msg) | ExecError::TimedOut(msg) | ExecError::Unavailable(msg) => msg,
         // Unreachable with the guard off, but a panic here would take the app
         // down for a message we can perfectly well render.
         ExecError::Prompted => "MEGAcmd asked for input unexpectedly".to_string(),
@@ -76,7 +76,29 @@ pub fn exec(args: &[&str]) -> Result<String, String> {
 /// matching on an error string.
 pub enum ExecError {
     Prompted,
+    /// MEGAcmd ran and reported an error (non-zero exit).
     Failed(String),
+    /// MEGAcmd ran and was killed for exceeding the timeout. Retrying the same
+    /// work (or the same command through another binary) would just burn the
+    /// timeout again.
+    TimedOut(String),
+    /// No binary could be spawned (not installed / not executable). The only
+    /// variant for which trying a different binary makes sense.
+    Unavailable(String),
+}
+
+/// Like `exec`, but keeps the failure kind, for callers that must not retry
+/// after a timeout.
+pub fn exec_detailed(args: &[&str]) -> Result<String, ExecError> {
+    exec_inner(args, false)
+}
+
+/// Whether a failed `mega-exec` attempt warrants trying the per-command
+/// `mega-<cmd>` binary. Only when nothing ran: if `mega-exec` actually
+/// executed and failed (wrong password, timeout...), running the command a
+/// second time sends a login twice and doubles every timeout.
+fn should_fall_back(result: &Result<String, ExecError>) -> bool {
+    matches!(result, Err(ExecError::Unavailable(_)))
 }
 
 /// Like `exec`, but an interactive prompt ends the run immediately with
@@ -88,12 +110,9 @@ pub fn exec_guarding_prompts(args: &[&str]) -> Result<String, ExecError> {
 fn exec_inner(args: &[&str], guard_prompts: bool) -> Result<String, ExecError> {
     // Try mega-exec first (single binary that dispatches)
     let result = try_exec("mega-exec", args, &redact_args(args), guard_prompts);
-    if result.is_ok() {
-        return result;
-    }
-    // A prompt is a real answer from a binary that ran: do not fall through to
-    // the next candidate and ask the user's credentials a second time.
-    if matches!(result, Err(ExecError::Prompted)) {
+    // Anything but "could not spawn" is a real answer from a binary that ran
+    // (success, prompt, error or timeout): do not run the command again.
+    if !should_fall_back(&result) {
         return result;
     }
 
@@ -103,7 +122,7 @@ fn exec_inner(args: &[&str], guard_prompts: bool) -> Result<String, ExecError> {
         // Here the subcommand is the binary name itself, so every remaining
         // argument is user data and must be redacted.
         let fallback = try_exec(&mega_cmd, rest, &count_label(rest.len()), guard_prompts);
-        if fallback.is_ok() || matches!(fallback, Err(ExecError::Prompted)) {
+        if !matches!(fallback, Err(ExecError::Unavailable(_))) {
             return fallback;
         }
     }
@@ -363,7 +382,7 @@ fn try_exec(
                     msg.push_str("\nPartial output:\n");
                     msg.push_str(partial);
                 }
-                return Err(ExecError::Failed(msg));
+                return Err(ExecError::TimedOut(msg));
             }
             Err(RunError::Prompted) => return Err(ExecError::Prompted),
             Err(RunError::Wait(e)) => {
@@ -380,7 +399,7 @@ fn try_exec(
                     );
                     continue; // Try next candidate
                 } else {
-                    return Err(ExecError::Failed(format!(
+                    return Err(ExecError::Unavailable(format!(
                         "Failed to execute '{}': {}",
                         candidate, e
                     )));
@@ -389,40 +408,35 @@ fn try_exec(
         }
     }
 
-    Err(ExecError::Failed(last_err))
+    Err(ExecError::Unavailable(last_err))
+}
+
+/// How long the availability probe waits for an answer. `mega-exec version` talks
+/// to the server and may have to boot it, so a cold start can exceed this.
+const AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Does `candidate` exist and start? "Installed" means the binary could be
+/// spawned, NOT that it answered in time or exited 0: a cold MEGAcmd start can
+/// outlast the timeout, and the server being down is a different problem from
+/// MEGAcmd being missing (`mega_check_status` reports those separately).
+fn binary_runs(candidate: &str, args: &[&str]) -> bool {
+    let mut cmd = hidden_command(candidate);
+    cmd.args(args);
+    !matches!(
+        run_with_timeout(&mut cmd, AVAILABILITY_TIMEOUT, false),
+        Err(RunError::Spawn(_))
+    )
 }
 
 /// Check if MEGAcmd binaries are available on the system.
 /// Tries platform-specific paths in addition to PATH.
 pub fn is_available() -> bool {
-    // Try mega-exec with all platform paths
-    for candidate in &binary_candidates("mega-exec") {
-        if hidden_command(candidate)
-            .arg("version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .and_then(|mut c| c.wait())
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            return true;
-        }
-    }
-    // Fallback: try mega-version with all platform paths
-    for candidate in &binary_candidates("mega-version") {
-        if hidden_command(candidate)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .and_then(|mut c| c.wait())
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            return true;
-        }
-    }
-    false
+    binary_candidates("mega-exec")
+        .iter()
+        .any(|c| binary_runs(c, &["version"]))
+        || binary_candidates("mega-version")
+            .iter()
+            .any(|c| binary_runs(c, &[]))
 }
 
 /// Get MEGAcmd version string
@@ -532,6 +546,27 @@ mod tests {
                 _ => panic!("expected a spawn error"),
             }
         }
+    }
+
+    #[test]
+    fn a_missing_binary_is_not_installed() {
+        assert!(!binary_runs("/nonexistent/dnjplayer-test-binary", &[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_binary_counts_as_installed_even_if_it_fails() {
+        assert!(binary_runs("sh", &["-c", "exit 3"]));
+    }
+
+    #[test]
+    fn falls_back_only_when_nothing_could_be_spawned() {
+        assert!(should_fall_back(&Err(ExecError::Unavailable("x".into()))));
+        // mega-exec ran: re-running would double a login / a 60 s timeout.
+        assert!(!should_fall_back(&Ok(String::new())));
+        assert!(!should_fall_back(&Err(ExecError::Failed("bad password".into()))));
+        assert!(!should_fall_back(&Err(ExecError::TimedOut("slow".into()))));
+        assert!(!should_fall_back(&Err(ExecError::Prompted)));
     }
 
     #[test]

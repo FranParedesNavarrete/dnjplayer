@@ -18,23 +18,6 @@ export async function getDb(): Promise<Database> {
 	return db;
 }
 
-export async function getSetting(key: string): Promise<string | null> {
-	const database = await getDb();
-	const result: { value: string }[] = await database.select(
-		'SELECT value FROM settings WHERE key = $1',
-		[key]
-	);
-	return result.length > 0 ? result[0].value : null;
-}
-
-export async function setSetting(key: string, value: string): Promise<void> {
-	const database = await getDb();
-	await database.execute(
-		'INSERT OR REPLACE INTO settings (key, value) VALUES ($1, $2)',
-		[key, value]
-	);
-}
-
 // --- Watched files ---
 //
 // Every function below that takes or returns a `key` deals in STORED ROW KEYS,
@@ -223,6 +206,30 @@ export async function toggleFavorite(key: string, filename: string, entryType: '
 			[key, filename, entryType]
 		);
 		return true; // added
+	}
+}
+
+/**
+ * Idempotent counterpart of {@link toggleFavorite}: leaves the row present (`on`) or
+ * absent, whatever it was. Safe to repeat or race — no SELECT-then-INSERT window, so
+ * no primary-key error and no double flip.
+ *
+ * @param key Stored row key (see {@link toDbKey}), not a bare path.
+ */
+export async function setFavorite(
+	key: string,
+	on: boolean,
+	filename: string,
+	entryType: 'file' | 'folder'
+): Promise<void> {
+	const database = await getDb();
+	if (on) {
+		await database.execute(
+			'INSERT OR IGNORE INTO favorites (mega_path, filename, entry_type) VALUES ($1, $2, $3)',
+			[key, filename, entryType]
+		);
+	} else {
+		await database.execute('DELETE FROM favorites WHERE mega_path = $1', [key]);
 	}
 }
 

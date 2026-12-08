@@ -10,7 +10,7 @@ Play video from your Mega.io cloud storage *or* straight off your own drives, wi
 - **Local files** — Browse your computer and external drives, save folders as reusable libraries, and play without installing a second player. Works with no MEGAcmd and no Mega account
 - **Audio & subtitle tracks** — Pick any audio or subtitle track in files that carry several, load an external subtitle file, and set a preferred language that is applied automatically
 - **Embedded player** — libmpv-based playback with hardware decoding (`hwdec=auto-safe`), rendered by mpv's `gpu-next` output inside the app window
-- **Overlay controls (macOS)** — Title, timeline and actions are drawn *over* the video and auto-hide when idle. On Windows the same controls live in a bar below the video (see [Architecture](#architecture))
+- **Overlay controls** — Title, timeline and actions are drawn *over* the video and auto-hide when idle, on macOS and Windows (see [Architecture](#architecture))
 - **Resume playback** — Files reopen where you left them, with no prompt. A position is kept between 1 s and 90% of the duration and dropped past that, so finishing a file makes the next play start over
 - **Anime4K upscaling** — Real-time GPU shaders (Mode A/B/C) with variant selection (S/M/L/VL/UL), switchable via keyboard shortcuts
 - **History & Favorites** — Track watched content with play counts, bookmark files and folders for quick access
@@ -35,40 +35,64 @@ Play video from your Mega.io cloud storage *or* straight off your own drives, wi
 | Icons | [Lucide](https://lucide.dev/) |
 | Package manager | pnpm (monorepo with workspaces) |
 
-## Prerequisites
+## Install
 
-### Required
+Download the installer for your platform from the [latest release](https://github.com/FranParedesNavarrete/dnjplayer/releases/latest). The app updates itself afterwards (**Settings → Updates**).
+
+| Platform | Download | Bundled in the app | You install |
+|---|---|---|---|
+| **Windows** (x64) | `dnjplayer_<version>_x64-setup.exe` | libmpv, Anime4K shaders | MEGAcmd — only for Mega.io |
+| **macOS** (Apple Silicon) | `dnjplayer-<version>-macOS-arm64.dmg` | libmpv and its whole dependency tree, Anime4K shaders | MEGAcmd — only for Mega.io |
+
+That is the whole list:
+
+- **Nothing is needed to play local files.** The video engine and the shaders ship inside the app — no mpv, no Homebrew, no codec pack.
+- **[MEGAcmd](https://mega.io/cmd) is needed only for Mega.io streaming.** It is MEGA's own command-line client and is not bundled; install it with MEGA's installer. dnjplayer finds it, starts it in the background and stops its WebDAV shares on exit. If it is missing, the Browse page says so and links to the download.
+- Windows uses the system **WebView2** runtime, which is part of Windows 11; on Windows 10 the installer fetches it if it is not there.
+
+There is no Linux package yet — on Linux, build from source.
+
+## Building from source
+
+Only needed to develop dnjplayer or to cut a release. None of this applies to the installers above.
+
+### All platforms
 
 - **Node.js** >= 18
 - **pnpm** >= 9
 - **Rust** >= 1.70 — install via [rustup](https://rustup.rs/)
-- **MEGAcmd** — download from [mega.io/cmd](https://mega.io/cmd)
+- **MEGAcmd** — from [mega.io/cmd](https://mega.io/cmd), only to use the Mega.io side of the app
+
+The Anime4K shaders (`apps/desktop/static/shaders/`) and the small `libmpv-wrapper` libraries (`apps/desktop/src-tauri/lib/`) are committed to the repo. What is left per platform is libmpv itself.
 
 ### macOS
 
 ```bash
-# Install libmpv via Homebrew
+# libmpv for development
 brew install mpv
 
-# Create symlinks for Tauri to find libmpv at runtime
+# Symlinks so the dev build finds libmpv at runtime
 mkdir -p ~/lib
 ln -sf /opt/homebrew/lib/libmpv.dylib ~/lib/libmpv.dylib
 ln -sf /opt/homebrew/lib/libmpv.2.dylib ~/lib/libmpv.2.dylib
+
+# Only to build the distributable .app / .dmg
+brew install dylibbundler create-dmg
 ```
 
 ### Windows
 
-The `libmpv-wrapper.dll` is bundled in the repo. You also need `libmpv-2.dll` (the mpv runtime):
+- **Microsoft C++ Build Tools** ("Desktop development with C++"), required by Rust's MSVC toolchain
+- **`libmpv-2.dll`** (x64) in `apps/desktop/src-tauri/lib/`. It is too large to commit:
 
 ```bash
-# Option 1: Run the setup script (requires Git Bash + 7-Zip)
+# Option 1: the setup script (requires Git Bash + 7-Zip)
 bash apps/desktop/scripts/setup-libmpv.sh
 
-# Option 2: Manual download
+# Option 2: by hand
 # 1. Go to https://github.com/zhongfly/mpv-winbuild/releases
 # 2. Download the latest mpv-dev-x86_64-*.7z
-# 3. Extract libmpv-2.dll from the archive
-# 4. Place it in apps/desktop/src-tauri/lib/
+# 3. Extract libmpv-2.dll and place it in apps/desktop/src-tauri/lib/
 ```
 
 ### Linux
@@ -82,17 +106,6 @@ sudo dnf install mpv-libs-devel
 
 # Arch
 sudo pacman -S mpv
-```
-
-### Anime4K Shaders (optional)
-
-To enable real-time upscaling, download the Anime4K shader pack and place the `.glsl` files in `apps/desktop/static/shaders/`:
-
-```bash
-# Download the latest release from https://github.com/bloc97/Anime4K/releases
-# Extract and move .glsl files directly into the shaders directory
-unzip Anime4K_v4.0.1.zip -d /tmp/anime4k
-mv /tmp/anime4k/**/*.glsl apps/desktop/static/shaders/
 ```
 
 ## Quick Start
@@ -112,7 +125,7 @@ bash apps/desktop/scripts/setup-libmpv.sh
 pnpm tauri dev
 ```
 
-The app will open with the Tauri window. MEGAcmd must be installed — the app manages `mega-cmd-server` automatically as a background process.
+The app will open with the Tauri window. With MEGAcmd installed, the app manages `mega-cmd-server` automatically as a background process; without it, only local playback is available.
 
 ## Development
 
@@ -153,18 +166,22 @@ report.
 ### macOS
 
 ```bash
-# Build .app and .dmg with proper libmpv bundling
+# Build a self-contained .app and .dmg
 cd apps/desktop
 pnpm tauri:build:macos
 ```
 
-The build script handles copying `libmpv-wrapper.dylib` to the correct bundle location and setting up library search paths for the system-installed libmpv (via Homebrew).
+The build script vendors Homebrew's libmpv and its whole dependency tree into the bundle and rewrites the library paths, so the resulting app runs on a Mac with no Homebrew and no mpv installed.
 
 ### Windows
 
 ```bash
 pnpm tauri build
 ```
+
+`libmpv-2.dll` and the shaders are packaged into the installer as resources.
+
+Signed releases with auto-update metadata go through `pnpm release:macos` and `scripts/release-windows.ps1` — see [docs/UPDATER.md](docs/UPDATER.md).
 
 ### Linux
 
@@ -213,7 +230,7 @@ dnjplayer/
 | **Browse Mega** | `/` | Mega.io cloud file browser, with login and recursive search |
 | **Local Files** | `/local` | Your drives and saved folders. Available without MEGAcmd |
 | **History** | `/history` | Watch history and favorites (with tabs), for both sources |
-| **Player** | `/player` | Embedded video playback. Controls overlay the video on macOS, and sit in a bar below it on Windows |
+| **Player** | `/player` | Embedded video playback, with the controls overlaid on the video |
 | **Queue** | `/queue` | Playback queue for the chapters/episodes lined up |
 | **Settings** | `/settings` | Theme, language, Mega status, shader defaults, track languages |
 
@@ -312,10 +329,10 @@ Then, for either source:
 
 On **macOS** and **Windows**, mpv runs as a child/owned window of the Tauri window, and Rust commands dispatched to the main thread (required by the NSWindow/Win32 APIs) keep its position and size in sync with the video area.
 
-The two platforms differ in stacking order, which is why the controls differ:
+On both, mpv's window sits *below* the transparent webview, and while a video plays the document carries a `video-hole` class so nothing paints over the video area. The DOM therefore composites on top of the video, which is what makes the overlay controls possible:
 
-- **macOS** — mpv's window is ordered *below* the transparent Tauri window, and while a video plays the document carries a `video-hole` class so nothing paints over the video area. The DOM therefore composites on top of the video, which is what makes the overlay controls possible. Native fullscreen is not used: AppKit re-orders child windows above the parent, so fullscreen is a borderless maximize.
-- **Windows** — mpv's window is re-parented *on top* of WebView2, so no DOM element can overlap the video yet. The controls stay in a bar below it, and because mpv swallows mouse-move events there, the app polls the cursor position to know when to reveal them.
+- **macOS** — mpv's NSWindow is a child window ordered below the Tauri window. Native fullscreen is not used: AppKit re-orders child windows above the parent, so fullscreen is a borderless window sized to the screen.
+- **Windows** — mpv's HWND is a child of the Tauri window kept at the bottom of the z-order, under the WebView2 child window. It must not carry `WS_CLIPSIBLINGS`, or Windows clips away everything the webview overlaps — which is all of it.
 
 On both, the surface is kept in sync by a `ResizeObserver` on the video area plus window resize/scroll listeners — not by a `requestAnimationFrame` loop.
 

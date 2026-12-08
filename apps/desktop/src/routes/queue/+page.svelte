@@ -1,39 +1,159 @@
 <script lang="ts">
-	import { Layers, X, Trash2, Play, Music } from 'lucide-svelte';
+	import { onMount } from 'svelte';
+	import { Layers, X, Trash2, Play, Music, History, ChevronDown, ChevronUp, RotateCcw } from 'lucide-svelte';
 	import { t } from '$lib/i18n';
 	import { playlist, playlistIndex, playerActive } from '$lib/stores/player-ui';
-	import {
-		resolvePlayableUrl,
-		prefetchAround,
-		invalidate,
-		clearPrefetchCache
-	} from '$lib/services/prefetch-service';
-	import { loadVideo, cancelPreopen } from '$lib/services/player-service';
-	import { setProperty } from 'tauri-plugin-libmpv-api';
-	import { markWatched, toDbKey } from '$lib/services/db-service';
-	import { log } from '$lib/log';
+	import { invalidate, clearPrefetchCache } from '$lib/services/prefetch-service';
+	import { playAt, cancelPreopen } from '$lib/services/player-service';
 	import { goto } from '$app/navigation';
+	import { notify } from '$lib/stores/notifications';
+	import { log } from '$lib/log';
+	import {
+		getSavedQueues,
+		getSavedQueueItems,
+		toPlaylistItems,
+		deleteSavedQueue,
+		clearSavedQueues,
+		syncEditedQueue,
+		detachQueue,
+		type SavedQueue,
+		type SavedQueueItem
+	} from '$lib/services/queue-history-service';
+	import { itemFraction, parseSqlUtc, resumeIndex, summarizeProgress } from '$lib/utils/queue-history';
+
+	let saved = $state<SavedQueue[]>([]);
+	let expanded = $state<number | null>(null);
+	let expandedItems = $state<SavedQueueItem[]>([]);
+	let confirmClearSaved = $state(false);
+	let busyId = $state<number | null>(null);
+
+	onMount(() => {
+		void loadSaved();
+	});
+
+	// Reload when the live queue changes: the service writes a saved queue as soon
+	// as playAt() commits, so the list stays current without polling.
+	let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+	$effect(() => {
+		void $playlist;
+		void $playlistIndex;
+		clearTimeout(reloadTimer);
+		reloadTimer = setTimeout(() => void loadSaved(), 400);
+		return () => clearTimeout(reloadTimer);
+	});
+
+	async function loadSaved() {
+		try {
+			saved = await getSavedQueues();
+			// Keep an open item list in step with a reload (progress, edits).
+			if (expanded !== null) {
+				if (saved.some((q) => q.id === expanded)) {
+					expandedItems = await getSavedQueueItems(expanded);
+				} else {
+					expanded = null;
+				}
+			}
+		} catch (e) {
+			log.warn('[queue] Could not read saved queues:', e);
+		}
+	}
+
+	function formatDate(value: string): string {
+		try {
+			return parseSqlUtc(value).toLocaleString(undefined, {
+				day: 'numeric',
+				month: 'short',
+				hour: '2-digit',
+				minute: '2-digit'
+			});
+		} catch {
+			return value;
+		}
+	}
+
+	async function toggleItems(q: SavedQueue) {
+		if (expanded === q.id) {
+			expanded = null;
+			return;
+		}
+		try {
+			expandedItems = await getSavedQueueItems(q.id);
+			expanded = q.id;
+		} catch (e) {
+			notify('error', $t['queue.loadFailed'], {
+				detail: e instanceof Error ? e.message : String(e),
+				persistent: true
+			});
+		}
+	}
+
+	/**
+	 * Rebuild the playlist from the stored keys and start at `start` (default:
+	 * where the queue was left). Mega URLs are resolved by playAt(), which raises
+	 * its own toast if MEGAcmd is down or logged out; a missing local file fails
+	 * in mpv's load and is reported the same way. Per-item resume positions apply
+	 * through the normal resume mechanism.
+	 */
+	async function resumeQueue(q: SavedQueue, start?: number) {
+		if (busyId !== null) return;
+		busyId = q.id;
+		try {
+			const items = toPlaylistItems(await getSavedQueueItems(q.id));
+			if (items.length === 0) {
+				notify('info', $t['queue.emptySaved']);
+				return;
+			}
+			const index = Math.min(
+				start ?? resumeIndex(q.currentIndex, items.length, q.finished),
+				items.length - 1
+			);
+			// playAt() snapshots the index it rolls back to from the store, so the
+			// index must NOT be pre-set. Keep the live queue so a failed resume
+			// leaves what is playing exactly as it was.
+			const prevItems = $playlist;
+			const prevIndex = $playlistIndex;
+			void cancelPreopen();
+			clearPrefetchCache();
+			playlist.set(items);
+			if (await playAt(index)) {
+				goto('/player');
+			} else {
+				playlist.set(prevItems);
+				playlistIndex.set(prevIndex);
+				void cancelPreopen();
+			}
+		} catch (e) {
+			log.error('[queue] Resume failed:', e);
+			notify('error', $t['queue.loadFailed'], {
+				detail: e instanceof Error ? e.message : String(e),
+				persistent: true
+			});
+		} finally {
+			busyId = null;
+		}
+	}
+
+	async function removeSaved(q: SavedQueue) {
+		await deleteSavedQueue(q.id);
+		if (expanded === q.id) expanded = null;
+		await loadSaved();
+	}
+
+	async function clearSaved() {
+		if (!confirmClearSaved) {
+			confirmClearSaved = true;
+			return;
+		}
+		confirmClearSaved = false;
+		await clearSavedQueues();
+		expanded = null;
+		await loadSaved();
+	}
 
 	async function playItem(index: number) {
-		const items = $playlist;
-		if (index < 0 || index >= items.length) return;
-
-		const item = items[index];
-		playlistIndex.set(index);
-
-		try {
-			const url = await resolvePlayableUrl(item);
-			await loadVideo(url, item.name);
-			await setProperty('pause', 'no');
-			prefetchAround(index);
-			// toDbKey is required so local items aren't stored as bare (= Mega) keys.
-			markWatched(toDbKey(item.source, item.path), item.name).catch((e) =>
-				log.warn('[queue] Failed to mark watched:', e)
-			);
-			goto('/player');
-		} catch (e) {
-			log.error('[queue] Failed to play item:', e);
-		}
+		if (index < 0 || index >= $playlist.length) return;
+		// playAt() keeps the queue index consistent and reports failures itself.
+		if (await playAt(index)) goto('/player');
 	}
 
 	function removeItem(index: number) {
@@ -58,11 +178,14 @@
 		} else if (index === currentIdx && currentIdx >= items.length) {
 			playlistIndex.set(items.length - 1);
 		}
+		// An edit of this queue, not a new one: update its saved row in place.
+		void syncEditedQueue();
 	}
 
 	function clearQueue() {
 		playlist.set([]);
 		playlistIndex.set(0);
+		detachQueue();
 		clearPrefetchCache();
 		void cancelPreopen();
 	}
@@ -85,7 +208,7 @@
 	</div>
 
 	{#if $playlist.length === 0}
-		<div class="empty-state">
+		<div class="empty-state" class:compact={saved.length > 0}>
 			<div class="empty-icon">
 				<Layers size={48} strokeWidth={1.2} />
 			</div>
@@ -94,6 +217,7 @@
 			<a href="/" class="btn-primary">{$t['nav.browse']}</a>
 		</div>
 	{:else}
+		<h3 class="section-title">{$t['queue.current']}</h3>
 		<div class="queue-list">
 			{#each $playlist as item, i}
 				{@const isCurrent = i === $playlistIndex && $playerActive}
@@ -124,9 +248,272 @@
 			{/each}
 		</div>
 	{/if}
+
+	<section class="recent">
+		<div class="header-row recent-head">
+			<div>
+				<h3 class="section-title">
+					<History size={16} />
+					{$t['queue.recent']}
+				</h3>
+				<p class="subtitle">{$t['queue.recentHint']}</p>
+			</div>
+			{#if saved.length > 0}
+				<button class="clear-btn" class:confirm={confirmClearSaved} onclick={clearSaved}>
+					{#if confirmClearSaved}
+						{$t['queue.clearSavedConfirm']}
+					{:else}
+						<Trash2 size={14} />
+						{$t['queue.clearSaved']}
+					{/if}
+				</button>
+			{/if}
+		</div>
+
+		{#if saved.length === 0}
+			<p class="recent-empty">{$t['queue.recentEmpty']}</p>
+		{:else}
+			<div class="saved-list">
+				{#each saved as q (q.id)}
+					{@const prog = summarizeProgress(q.currentIndex, q.itemCount, q.finished)}
+					<div class="saved-card">
+						<div class="saved-row">
+							<div class="saved-info">
+								<span class="saved-title">{q.title}</span>
+								<span class="saved-meta">
+									{$t['queue.itemCount'].replace('{count}', String(q.itemCount))}
+									·
+									{#if q.finished}
+										{$t['queue.finished']}
+									{:else}
+										{$t['queue.episodeOf']
+											.replace('{k}', String(prog.episode))
+											.replace('{n}', String(prog.total))}
+									{/if}
+									· {$t['queue.lastPlayed'].replace('{date}', formatDate(q.updatedAt))}
+								</span>
+								<div class="saved-bar">
+									<div
+										class="saved-bar-fill"
+										style="width: {prog.total ? (prog.done / prog.total) * 100 : 0}%"
+									></div>
+								</div>
+							</div>
+							<div class="saved-actions">
+								<button
+									class="btn-resume"
+									disabled={busyId !== null}
+									onclick={() => resumeQueue(q)}
+								>
+									{#if q.finished}
+										<RotateCcw size={14} />
+										{$t['queue.restart']}
+									{:else}
+										<Play size={14} />
+										{$t['queue.resume']}
+									{/if}
+								</button>
+								<button
+									class="icon-btn"
+									onclick={() => toggleItems(q)}
+									title={expanded === q.id ? $t['queue.hideItems'] : $t['queue.showItems']}
+								>
+									{#if expanded === q.id}<ChevronUp size={16} />{:else}<ChevronDown size={16} />{/if}
+								</button>
+								<button
+									class="icon-btn danger"
+									onclick={() => removeSaved(q)}
+									title={$t['queue.deleteSaved']}
+								>
+									<X size={16} />
+								</button>
+							</div>
+						</div>
+						{#if expanded === q.id}
+							<div class="saved-items">
+								{#each expandedItems as it (it.position)}
+									{@const frac = itemFraction(it.positionSeconds, it.durationSeconds)}
+									{@const isPastItem = q.finished || it.position < q.currentIndex}
+									<div class="queue-item" class:current={!q.finished && it.position === q.currentIndex} class:past={isPastItem}>
+										<button
+											class="item-play"
+											disabled={busyId !== null}
+											onclick={() => resumeQueue(q, it.position)}
+											title={$t['queue.playFromHere']}
+										>
+											<Play size={16} />
+										</button>
+										<div class="item-info">
+											<span class="item-index">{it.position + 1}</span>
+											<span class="item-name">{it.name}</span>
+											{#if frac !== null && !isPastItem}
+												<span class="item-frac">{Math.round(frac * 100)}%</span>
+											{/if}
+										</div>
+									</div>
+								{/each}
+							</div>
+						{/if}
+					</div>
+				{/each}
+			</div>
+		{/if}
+	</section>
 </div>
 
 <style>
+	.section-title {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		font-size: 1.05rem;
+		font-weight: 600;
+		margin-bottom: 8px;
+	}
+
+	.recent {
+		margin-top: 36px;
+	}
+
+	.recent-head {
+		margin-bottom: 12px;
+	}
+
+	.recent-empty {
+		color: var(--text-secondary);
+		font-size: 0.9rem;
+	}
+
+	.empty-state.compact {
+		padding: 28px 20px;
+	}
+
+	.clear-btn.confirm {
+		color: var(--danger, #ef4444);
+		border-color: var(--danger, #ef4444);
+	}
+
+	.saved-list {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.saved-card {
+		background: var(--bg-secondary);
+		border: 1px solid var(--border);
+		border-radius: 8px;
+		padding: 10px 12px;
+	}
+
+	.saved-row {
+		display: flex;
+		align-items: center;
+		gap: 12px;
+	}
+
+	.saved-info {
+		flex: 1;
+		min-width: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+
+	.saved-title {
+		font-size: 0.95rem;
+		font-weight: 600;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.saved-meta {
+		color: var(--text-secondary);
+		font-size: 0.78rem;
+	}
+
+	.saved-bar {
+		height: 3px;
+		border-radius: 2px;
+		background: var(--bg-tertiary);
+		overflow: hidden;
+	}
+
+	.saved-bar-fill {
+		height: 100%;
+		background: var(--accent);
+	}
+
+	.saved-actions {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+		flex-shrink: 0;
+	}
+
+	.btn-resume {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		padding: 6px 12px;
+		border-radius: 6px;
+		border: none;
+		background: var(--accent);
+		color: var(--bg-primary);
+		font-size: 0.8rem;
+		font-weight: 600;
+		cursor: pointer;
+		white-space: nowrap;
+	}
+
+	.btn-resume:hover:not(:disabled) {
+		background: var(--accent-hover);
+	}
+
+	.btn-resume:disabled,
+	.item-play:disabled {
+		opacity: 0.5;
+		cursor: default;
+	}
+
+	.icon-btn {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 30px;
+		height: 30px;
+		border-radius: 6px;
+		border: none;
+		background: transparent;
+		color: var(--text-muted);
+		cursor: pointer;
+	}
+
+	.icon-btn:hover {
+		background: var(--bg-tertiary);
+		color: var(--text-primary);
+	}
+
+	.icon-btn.danger:hover {
+		color: var(--danger, #ef4444);
+	}
+
+	.saved-items {
+		margin-top: 8px;
+		padding-top: 8px;
+		border-top: 1px solid var(--border);
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+	}
+
+	.item-frac {
+		font-size: 0.72rem;
+		color: var(--text-secondary);
+		flex-shrink: 0;
+	}
+
 	.queue-page {
 		max-width: var(--content-max);
 	}

@@ -1,7 +1,10 @@
 <script lang="ts">
 	import { speed } from '$lib/stores/player';
 	import { setSpeed } from '$lib/services/player-service';
+	import { roomRole } from '$lib/stores/room';
 	import { t } from '$lib/i18n';
+
+	const locked = $derived($roomRole === 'guest');
 
 	const PRESETS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
 
@@ -16,13 +19,14 @@
 			<button
 				class="chip"
 				class:active={isActive(preset, $speed)}
+				disabled={locked}
 				onclick={() => setSpeed(preset)}
 			>
 				{preset}x
 			</button>
 		{/each}
 	</div>
-	<span class="hint">{$t['player.speedHint']}</span>
+	<span class="hint">{locked ? $t['room.toast.speedLocked'] : $t['player.speedHint']}</span>
 </div>
 
 <style>
@@ -50,7 +54,12 @@
 		transition: background 0.15s, border-color 0.15s;
 	}
 
-	.chip:hover {
+	.chip:disabled {
+		opacity: 0.5;
+		cursor: default;
+	}
+
+	.chip:hover:not(:disabled) {
 		background: var(--ov-chip-hover);
 	}
 

@@ -1,14 +1,21 @@
+<script module lang="ts">
+	import { createScrollMemory } from '$lib/utils/scroll-memory';
+	// Scroll offset of every folder visited, keyed by section + path. Module scope so
+	// it also survives leaving the browser (e.g. playing a file and coming back).
+	const scrollMemory = createScrollMemory();
+</script>
+
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { megaListFiles, megaListShares, megaSearch } from '$lib/services/mega-service';
 	import {
 		resolvePlayableUrl,
 		prefetchAround,
 		clearPrefetchCache
 	} from '$lib/services/prefetch-service';
-	import { loadVideo } from '$lib/services/player-service';
-	import { markWatched, getWatchedPaths, getFavoritePaths, toggleFavorite } from '$lib/services/db-service';
+	import { isPlaybackLocked, loadVideo } from '$lib/services/player-service';
+	import { markWatched, getWatchedPaths, getFavoritePaths, setFavorite, toDbKey } from '$lib/services/db-service';
 	import { log } from '$lib/log';
 	import { currentPath, entries, isLoading, megaError } from '$lib/stores/mega';
 	import { playlist, playlistIndex } from '$lib/stores/player-ui';
@@ -17,7 +24,10 @@
 	import type { PlaylistItem } from '$lib/types/player';
 	import { Folder, Film, Music, Image, FileText, File, ArrowUp, Search, Cloud, Users, Check, Square, CheckSquare, Play, Loader2, Heart, X } from 'lucide-svelte';
 	import { t } from '$lib/i18n';
+	import { notify } from '$lib/stores/notifications';
 	import { isVideo, isAudio, isImage, isSubtitle } from '$lib/utils/media-types';
+	import { isFavoriteShortcut, setFavoriteOptimistic } from '$lib/utils/favorites';
+	import FavoriteButton from './FavoriteButton.svelte';
 
 	type SectionId = 'cloud' | 'shared';
 
@@ -30,6 +40,23 @@
 	let error = $state('');
 	let activeTab = $state<SectionId>('cloud');
 	let shares = $state<MegaShare[]>([]);
+	let browserEl: HTMLElement | undefined = $state();
+
+	function scrollKey(): string {
+		return activeTab === 'shared' && !isInsideShare ? 'shared:' : `path:${$currentPath}`;
+	}
+
+	function rememberScroll() {
+		if (searchActive) return; // a result list is not the folder's position
+		scrollMemory.save(scrollKey(), scrollMemory.find(browserEl));
+	}
+
+	/** After a listing renders, put the folder back where the user left it (top if new). */
+	async function restoreScroll(key: string) {
+		await tick();
+		if (key !== scrollKey()) return; // navigated elsewhere meanwhile
+		scrollMemory.restore(key, scrollMemory.find(browserEl));
+	}
 
 	// Global recursive search state
 	let searchResults = $state<MegaEntry[]>([]);
@@ -59,16 +86,92 @@
 		}
 	});
 
+	const favKey = (entry: MegaEntry) => toDbKey('mega', entry.path);
+	const isFav = (entry: MegaEntry) => favoritePaths.has(favKey(entry));
+	const favLabel = (entry: MegaEntry) => `${$t[isFav(entry) ? 'fav.remove' : 'fav.add']} (F)`;
+
+	// Keys whose favorite write is in flight: a second click / `f` on the same row is
+	// ignored until it lands, and the bulk button stays locked while it runs.
+	let pendingFav = $state<Set<string>>(new Set());
+	let bulkBusy = $state(false);
+
+	function setPending(key: string, on: boolean) {
+		const next = new Set(pendingFav);
+		if (on) next.add(key);
+		else next.delete(key);
+		pendingFav = next;
+	}
+
+	/** Write one favorite to an explicit state (idempotent); rolls back on failure. */
+	function writeFavorite(entry: MegaEntry, on: boolean): Promise<void> {
+		const key = favKey(entry);
+		return setFavoriteOptimistic({
+			key,
+			on,
+			current: () => favoritePaths,
+			commit: (next) => (favoritePaths = next),
+			persist: (v) => setFavorite(key, v, entry.name, entry.entry_type === 'folder' ? 'folder' : 'file')
+		});
+	}
+
+	/** Optimistic heart toggle; a DB failure rolls the heart back and raises a toast. */
 	async function handleToggleFavorite(entry: MegaEntry) {
-		const entryType = entry.entry_type === 'folder' ? 'folder' : 'file';
-		const added = await toggleFavorite(entry.path, entry.name, entryType as 'file' | 'folder');
-		const next = new Set(favoritePaths);
-		if (added) {
-			next.add(entry.path);
-		} else {
-			next.delete(entry.path);
+		const key = favKey(entry);
+		if (entry.entry_type !== 'folder' || pendingFav.has(key) || bulkBusy) return;
+		setPending(key, true);
+		try {
+			await writeFavorite(entry, !isFav(entry));
+		} catch (e) {
+			log.warn('[FileBrowser] Failed to toggle favorite:', e);
+			notify('error', $t['fav.error'], { detail: e instanceof Error ? e.message : String(e) });
+		} finally {
+			setPending(key, false);
 		}
-		favoritePaths = next;
+	}
+
+	// When a search is active, show recursive results; otherwise the current folder.
+	let sourceEntries = $derived(searchActive ? searchResults : $entries);
+
+	// Bulk action on the selection: if every selected item is already a favorite the
+	// button removes them, otherwise it adds the missing ones.
+	let selectedEntries = $derived(sourceEntries.filter((e) => selectedPaths.has(e.path)));
+	// Favorites are folders only (a series, not an episode), so the bulk button
+	// acts on the selected folders and ignores selected files.
+	let selectedFolders = $derived(selectedEntries.filter((e) => e.entry_type === 'folder'));
+	let allSelectedFav = $derived(
+		selectedFolders.length > 0 && selectedFolders.every((e) => favoritePaths.has(toDbKey('mega', e.path)))
+	);
+
+	async function favoriteSelected() {
+		if (bulkBusy) return;
+		const adding = !allSelectedFav;
+		// Explicit target state, so the result never depends on a stale read.
+		const targets = selectedFolders.filter((e) => isFav(e) !== adding && !pendingFav.has(favKey(e)));
+		if (targets.length === 0) return;
+		bulkBusy = true;
+		let changed = 0;
+		let failure: unknown = null;
+		try {
+			for (const entry of targets) {
+				try {
+					await writeFavorite(entry, adding);
+					changed++;
+				} catch (e) {
+					failure = e;
+				}
+			}
+		} finally {
+			bulkBusy = false;
+		}
+		if (failure) {
+			log.warn('[FileBrowser] Failed to update favorites:', failure);
+			notify('error', $t['fav.error'], {
+				detail: failure instanceof Error ? failure.message : String(failure)
+			});
+		}
+		if (changed > 0) {
+			notify('success', $t[adding ? 'fav.addedMany' : 'fav.removedMany'].replace('{count}', String(changed)));
+		}
 	}
 
 	let isInsideShare = $derived($currentPath.startsWith('//from/'));
@@ -95,6 +198,7 @@
 		} finally {
 			isLoading.set(false);
 		}
+		if (path === $currentPath) restoreScroll(`path:${path}`);
 	}
 
 	async function loadShares() {
@@ -111,6 +215,7 @@
 		} finally {
 			isLoading.set(false);
 		}
+		restoreScroll('shared:');
 	}
 
 	/**
@@ -180,6 +285,7 @@
 	}
 
 	function navigateToFolder(entry: MegaEntry) {
+		rememberScroll();
 		clearSelection();
 		// If we navigated from a search result, switch to the share section when
 		// the target lives inside an incoming share so the browse view loads it.
@@ -189,11 +295,13 @@
 	}
 
 	function navigateToShare(share: MegaShare) {
+		rememberScroll();
 		clearSelection();
 		currentPath.set(share.path);
 	}
 
 	function navigateUp() {
+		rememberScroll();
 		clearSelection();
 		const path = $currentPath;
 		if (activeTab === 'cloud' && path === '/') return;
@@ -210,6 +318,7 @@
 	}
 
 	function switchTab(tab: SectionId) {
+		rememberScroll();
 		clearSelection();
 		clearSearch();
 		activeTab = tab;
@@ -237,6 +346,8 @@
 	let loadingStep = $state('');
 
 	async function playVideo(entry: MegaEntry) {
+		// In a room as a guest: refuse BEFORE the queue is touched (toast included).
+		if (isPlaybackLocked()) return;
 		error = '';
 		loadingPlay = entry.name;
 		try {
@@ -258,6 +369,7 @@
 			markWatched(entry.path, entry.name).then(() => {
 				watchedPaths = new Set([...watchedPaths, entry.path]);
 			}).catch((e) => log.warn('[FileBrowser] Failed to mark watched:', e));
+			rememberScroll();
 			goto('/player');
 		} catch (e) {
 			log.error('[FileBrowser] playVideo failed:', e);
@@ -269,6 +381,8 @@
 	}
 
 	async function playSelected() {
+		// In a room as a guest: refuse BEFORE the queue is touched (toast included).
+		if (isPlaybackLocked()) return;
 		if (selectedPaths.size === 0) return;
 
 		loadingSelection = true;
@@ -291,6 +405,7 @@
 					.filter((f) => selectedPaths.has(f.path))
 					.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
 
+				const skipped: string[] = [];
 				for (const folder of selectedFolders) {
 					try {
 						const folderEntries = await megaListFiles(folder.path);
@@ -306,12 +421,18 @@
 						);
 					} catch (e) {
 						log.warn('[FileBrowser] Failed to load folder:', folder.path, e);
+						skipped.push(`${folder.path}: ${e instanceof Error ? e.message : String(e)}`);
 					}
+				}
+				if (skipped.length > 0) {
+					notify('error', $t['browser.foldersSkipped'].replace('{count}', String(skipped.length)), {
+						detail: skipped.join('\n')
+					});
 				}
 			}
 
 			if (playlistItems.length === 0) {
-				error = 'No video files found in selection.';
+				error = $t['browser.noVideosSelection'];
 				return;
 			}
 
@@ -329,6 +450,7 @@
 
 			log.info('[FileBrowser] Playlist loaded with', playlistItems.length, 'items');
 			clearSelection();
+			rememberScroll();
 			goto('/player');
 		} catch (e) {
 			log.error('[FileBrowser] playSelected failed:', e);
@@ -348,16 +470,17 @@
 
 	function handleEntryKeydown(e: KeyboardEvent, entry: MegaEntry) {
 		if (e.key === 'Enter') handleEntryClick(entry);
+		else if (entry.entry_type === 'folder' && isFavoriteShortcut(e)) {
+			e.preventDefault();
+			handleToggleFavorite(entry);
+		}
 	}
-
-	// When a search is active, show recursive results; otherwise the current folder.
-	let sourceEntries = $derived(searchActive ? searchResults : $entries);
 
 	let folders = $derived(sourceEntries.filter((e) => e.entry_type === 'folder'));
 	let files = $derived(sourceEntries.filter((e) => e.entry_type === 'file'));
 </script>
 
-<div class="file-browser">
+<div class="file-browser" bind:this={browserEl}>
 	<div class="section-tabs">
 		{#each SECTIONS as section}
 			<button
@@ -422,6 +545,12 @@
 				<button class="selection-clear-btn" onclick={clearSelection}>
 					{$t['browser.clearSelection']}
 				</button>
+				{#if selectedFolders.length > 0}
+					<button class="selection-fav-btn" onclick={favoriteSelected} disabled={bulkBusy}>
+						<Heart size={14} strokeWidth={2} fill={allSelectedFav ? 'currentColor' : 'none'} />
+						{$t[allSelectedFav ? 'fav.remove' : 'fav.add']}
+					</button>
+				{/if}
 				<button class="selection-play-btn" onclick={playSelected} disabled={loadingSelection}>
 					{#if loadingSelection}
 						<span class="spinner-small"></span>
@@ -469,7 +598,7 @@
 	{:else}
 		<div class="file-list">
 			{#each folders as entry (entry.path)}
-				<div class="file-entry-row">
+				<div class="file-entry-row is-folder">
 					<button
 						class="checkbox-btn"
 						class:disabled={foldersDisabled}
@@ -484,25 +613,34 @@
 					<button
 						class="file-entry is-folder"
 						onclick={() => handleEntryClick(entry)}
+						aria-keyshortcuts="f"
 						onkeydown={(e) => handleEntryKeydown(e, entry)}
 					>
 						<span class="entry-icon folder-icon">
 							<Folder size={16} strokeWidth={1.8} />
 						</span>
 						<span class="entry-name">{entry.name}</span>
+						{#if isFav(entry)}<span class="sr-only">{$t['fav.state']}</span>{/if}
 						<span class="entry-size">{entry.size}</span>
 					</button>
-					<button
-						class="fav-btn"
-						class:is-fav={favoritePaths.has(entry.path)}
-						onclick={(e) => { e.stopPropagation(); handleToggleFavorite(entry); }}
-					>
-						<Heart size={14} strokeWidth={1.8} />
-					</button>
+					<FavoriteButton
+						active={isFav(entry)}
+						label={favLabel(entry)}
+						onToggle={() => handleToggleFavorite(entry)}
+					/>
+					<span class="row-end">
+						<button
+							type="button"
+							class="row-hit"
+							tabindex="-1"
+							aria-hidden="true"
+							onclick={() => handleEntryClick(entry)}
+						></button>
+					</span>
 				</div>
 			{/each}
 			{#each files as entry (entry.path)}
-				<div class="file-entry-row">
+				<div class="file-entry-row" class:is-video={isVideo(entry.name)}>
 					{#if isVideo(entry.name)}
 						<button
 							class="checkbox-btn"
@@ -524,6 +662,7 @@
 						class:is-loading={loadingPlay === entry.name}
 						disabled={!!loadingPlay}
 						onclick={() => handleEntryClick(entry)}
+						aria-keyshortcuts="f"
 						onkeydown={(e) => handleEntryKeydown(e, entry)}
 					>
 						<span class="entry-icon" class:video-icon={isVideo(entry.name)}>
@@ -548,19 +687,25 @@
 							</span>
 						{/if}
 						<span class="entry-size">{entry.size}</span>
+					</button>
+					<!-- Favorites are folders only: keep the heart column so Play stays aligned. -->
+					<span class="fav-spacer" aria-hidden="true"></span>
+					<span class="row-end">
 						{#if loadingPlay === entry.name}
 							<span class="loading-badge">{loadingStep || $t['browser.loading']}</span>
 						{:else if isVideo(entry.name)}
-							<span class="play-badge">{$t['browser.play']}</span>
+							<button
+								type="button"
+								class="row-hit"
+								tabindex="-1"
+								aria-hidden="true"
+								disabled={!!loadingPlay}
+								onclick={() => handleEntryClick(entry)}
+							>
+								<span class="play-badge">{$t['browser.play']}</span>
+							</button>
 						{/if}
-					</button>
-					<button
-						class="fav-btn"
-						class:is-fav={favoritePaths.has(entry.path)}
-						onclick={(e) => { e.stopPropagation(); handleToggleFavorite(entry); }}
-					>
-						<Heart size={14} strokeWidth={1.8} />
-					</button>
+					</span>
 				</div>
 			{/each}
 		</div>
@@ -755,6 +900,36 @@
 		color: var(--text-primary);
 	}
 
+	.fav-spacer {
+		flex-shrink: 0;
+		width: 30px;
+	}
+
+	.selection-fav-btn {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		padding: 5px 12px;
+		border-radius: 4px;
+		background: transparent;
+		border: 1px solid var(--border);
+		color: var(--text-primary);
+		font-size: 0.8rem;
+		font-family: inherit;
+		cursor: pointer;
+		transition: all 0.15s;
+	}
+
+	.selection-fav-btn:disabled {
+		opacity: 0.6;
+		cursor: not-allowed;
+	}
+
+	.selection-fav-btn:hover:not(:disabled) {
+		color: var(--danger);
+		border-color: var(--danger);
+	}
+
 	.selection-play-btn {
 		display: flex;
 		align-items: center;
@@ -826,10 +1001,53 @@
 		overflow-y: auto;
 	}
 
+	/* The row, not the inner button, carries the highlight so the heart and the Play
+	   pill sit inside it. */
 	.file-entry-row {
 		display: flex;
 		align-items: center;
 		gap: 0;
+		border-radius: 6px;
+		transition: background 0.1s;
+	}
+
+	.file-entry-row:hover,
+	.file-entry-row:focus-within {
+		background: var(--bg-tertiary);
+	}
+
+	.file-entry-row.is-video:hover,
+	.file-entry-row.is-video:focus-within,
+	.file-entry-row.is-folder:hover,
+	.file-entry-row.is-folder:focus-within {
+		background: rgba(88, 166, 255, 0.08);
+	}
+
+	/* Fixed-width trailing area (Play pill / loading text) so hearts align across rows. */
+	.row-end {
+		display: flex;
+		align-items: stretch;
+		min-width: 84px;
+		align-self: stretch;
+		flex-shrink: 0;
+	}
+
+	/* Invisible click target filling the trailing area, so the whole row opens/plays. */
+	.row-hit {
+		flex: 1;
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		padding: 0 10px 0 0;
+		background: none;
+		border: none;
+		font: inherit;
+		cursor: pointer;
+	}
+
+	.row-end > .loading-badge {
+		align-self: center;
+		padding-right: 10px;
 	}
 
 	.checkbox-btn {
@@ -879,13 +1097,17 @@
 	}
 
 	.file-entry:hover {
-		background: var(--bg-tertiary);
 		cursor: pointer;
 	}
 
-	.file-entry.is-video:hover,
-	.file-entry.is-folder:hover {
+	/* Incoming-share rows are bare buttons (no row wrapper). */
+	.file-list > .file-entry:hover {
 		background: rgba(88, 166, 255, 0.08);
+	}
+
+	.file-entry:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: -2px;
 	}
 
 	.entry-icon {
@@ -901,6 +1123,15 @@
 
 	.entry-icon.video-icon {
 		color: var(--success);
+	}
+
+	.sr-only {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip: rect(0 0 0 0);
+		white-space: nowrap;
 	}
 
 	.entry-name {
@@ -946,11 +1177,15 @@
 		padding: 2px 8px;
 		border-radius: 4px;
 		flex-shrink: 0;
+		border: none;
+		font-family: inherit;
+		cursor: pointer;
 		opacity: 0;
 		transition: opacity 0.15s;
 	}
 
-	.file-entry:hover .play-badge {
+	.file-entry-row:hover .play-badge,
+	.file-entry-row:focus-within .play-badge {
 		opacity: 1;
 	}
 
@@ -964,35 +1199,6 @@
 		font-size: 0.7rem;
 		font-weight: 500;
 		flex-shrink: 0;
-	}
-
-	.fav-btn {
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		width: 32px;
-		height: 36px;
-		background: none;
-		border: none;
-		color: var(--text-muted);
-		cursor: pointer;
-		flex-shrink: 0;
-		border-radius: 4px;
-		transition: color 0.15s;
-		opacity: 0;
-	}
-
-	.file-entry-row:hover .fav-btn {
-		opacity: 1;
-	}
-
-	.fav-btn:hover {
-		color: #f85149;
-	}
-
-	.fav-btn.is-fav {
-		color: #f85149;
-		opacity: 1;
 	}
 
 	:global(.spin) {

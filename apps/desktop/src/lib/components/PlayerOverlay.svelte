@@ -47,7 +47,6 @@
 		loadShaderPreset,
 		playNext,
 		playPrev,
-		checkAutoAdvance,
 		cycleAudioTrack,
 		cycleSubtitleTrack,
 		setSubtitleDelay,
@@ -56,6 +55,8 @@
 	import TracksPanel from './player/TracksPanel.svelte';
 	import SpeedPanel from './player/SpeedPanel.svelte';
 	import VideoPanel from './player/VideoPanel.svelte';
+	import RoomPanel from './player/RoomPanel.svelte';
+	import { roomRole, members, pendingJoins } from '$lib/stores/room';
 	import {
 		Play,
 		Pause,
@@ -75,6 +76,8 @@
 		RotateCcw,
 		RotateCw,
 		X,
+		Users,
+		TriangleAlert,
 	} from 'lucide-svelte';
 	import { t } from '$lib/i18n';
 	import { log } from '$lib/log';
@@ -96,7 +99,7 @@
 	const SPEED_BOOST_HOLD_MS = 220;
 	const SPEED_BOOST_RATE = 2;
 
-	type Panel = 'none' | 'tracks' | 'speed' | 'video';
+	type Panel = 'none' | 'tracks' | 'speed' | 'video' | 'room';
 	let panel = $state<Panel>('none');
 
 	let pointerInTop = $state(false);
@@ -184,11 +187,6 @@
 		controlsPinned.set(panel !== 'none' || (!chromeOverVideo && showSpinner));
 	});
 
-	// Auto-advance to the next item when the current video ends.
-	$effect(() => {
-		checkAutoAdvance($currentTime, $duration);
-	});
-
 	// A new file invalidates the subtitle delay we are tracking locally.
 	//
 	// It has to reset MPV too, not just this variable: `sub-delay` is a global mpv
@@ -218,6 +216,31 @@
 	function togglePanel(next: Panel) {
 		panel = panel === next ? 'none' : next;
 		pokeUiActivity();
+	}
+
+	/**
+	 * Close an open panel when the pointer goes down anywhere else.
+	 *
+	 * On `pointerdown` rather than `click`, so the panel is gone before whatever
+	 * was clicked reacts — a `click` listener would fire after the video had
+	 * already been toggled underneath it.
+	 *
+	 * The panel's own toggle buttons are skipped via `data-panel-toggle`:
+	 * `pointerdown` runs BEFORE `click`, so without that exclusion pressing the
+	 * button would close the panel here and `togglePanel` would immediately
+	 * reopen it, making the button unable to close anything.
+	 *
+	 * macOS only in practice. On Windows the native mpv window is composited on
+	 * top of the webview and swallows pointer events over the video
+	 * (CLAUDE.md #2), so a click on the picture never reaches the DOM — which is
+	 * also why the panels are inline rather than floating there.
+	 */
+	function handleOutsidePointerDown(e: PointerEvent) {
+		if (panel === 'none') return;
+		const target = e.target as Element | null;
+		if (!target?.closest) return;
+		if (target.closest('.panel') || target.closest('[data-panel-toggle]')) return;
+		panel = 'none';
 	}
 
 	// --- Optimistic play/pause ----------------------------------------------
@@ -301,6 +324,12 @@
 
 	// --- Misc actions --------------------------------------------------------
 
+	// Hosting a room while playing a local file: the guests are NOT seeing it
+	// (rooms only announce Mega items — see hostOnItem in room-service). Kept on
+	// screen for as long as it is true, because the one-off toast is easy to miss.
+	let hostingLocalFile = $derived(
+		$roomRole === 'host' && $playlist[$playlistIndex]?.source === 'local'
+	);
 	let hasPrev = $derived($playlistIndex > 0);
 	let hasNext = $derived($playlistIndex < $playlist.length - 1);
 	let hasTrackChoices = $derived($audioTracks.length > 1 || $subtitleTracks.length > 0);
@@ -461,11 +490,12 @@
 				e.preventDefault();
 				break;
 			case 'n':
-				if (hasNext) playNext();
+				// playNext() reports its own failures (toast) and keeps the queue index honest.
+				if (hasNext) void playNext();
 				e.preventDefault();
 				break;
 			case 'p':
-				if (hasPrev) playPrev();
+				if (hasPrev) void playPrev();
 				e.preventDefault();
 				break;
 			case 'Escape':
@@ -499,11 +529,12 @@
 
 			// Playback speed: [ / ]
 			case '[':
-				setSpeed(Math.max(($speedStore ?? 1.0) - 0.25, 0.25));
+				// A guest's speed follows the host (room sync owns it).
+				if ($roomRole !== 'guest') setSpeed(Math.max(($speedStore ?? 1.0) - 0.25, 0.25));
 				e.preventDefault();
 				break;
 			case ']':
-				setSpeed(Math.min(($speedStore ?? 1.0) + 0.25, 2.0));
+				if ($roomRole !== 'guest') setSpeed(Math.min(($speedStore ?? 1.0) + 0.25, 2.0));
 				e.preventDefault();
 				break;
 
@@ -539,7 +570,12 @@
 	}
 </script>
 
-<svelte:window onkeydown={handleKeydown} onkeyup={handleKeyup} onblur={handleWindowBlur} />
+<svelte:window
+	onkeydown={handleKeydown}
+	onkeyup={handleKeyup}
+	onblur={handleWindowBlur}
+	onpointerdown={handleOutsidePointerDown}
+/>
 
 <!-- Buffering indicator, centred on the video. Deliberately a SIBLING of
      `.player-overlay` and not a child: the chrome hides by setting `opacity: 0`
@@ -588,7 +624,20 @@
 			<ChevronLeft size={22} strokeWidth={2} />
 		</button>
 		<span class="video-title">{$currentVideoTitle ?? $filename ?? ''}</span>
-		<div class="top-actions"></div>
+		<div class="top-actions">
+			{#if hostingLocalFile}
+				<span class="room-chip warn" title={$t['room.chipLocalTip']}>
+					<TriangleAlert size={13} strokeWidth={2} />
+					{$t['room.chipLocal']}
+				</span>
+			{/if}
+			{#if $roomRole !== 'none'}
+				<span class="room-chip">
+					<Users size={13} strokeWidth={2} />
+					{$t['room.chip'].replace('{n}', String(Math.max($members.length, 1)))}
+				</span>
+			{/if}
+		</div>
 	</div>
 
 	<!-- Bottom layer: panels, timeline, action row. -->
@@ -608,6 +657,7 @@
 					<span>
 						{#if panel === 'tracks'}{$t['player.tracks']}
 						{:else if panel === 'speed'}{$t['player.speed']}
+						{:else if panel === 'room'}{$t['room.panelTitle']}
 						{:else}{$t['player.adjustments']}{/if}
 					</span>
 					<button class="icon-btn small" onclick={() => (panel = 'none')} title={$t['player.close']}>
@@ -622,6 +672,8 @@
 					/>
 				{:else if panel === 'speed'}
 					<SpeedPanel />
+				{:else if panel === 'room'}
+					<RoomPanel />
 				{:else}
 					<VideoPanel />
 				{/if}
@@ -704,6 +756,7 @@
 					class="icon-btn"
 					class:active={panel === 'speed'}
 					onclick={() => togglePanel('speed')}
+					data-panel-toggle
 					aria-label={$t['player.speed']} data-tip={$t['player.speed']}
 				>
 					<Gauge size={18} strokeWidth={2} />
@@ -717,9 +770,26 @@
 						class="icon-btn"
 						class:active={panel === 'tracks'}
 						onclick={() => togglePanel('tracks')}
+					data-panel-toggle
 						aria-label={$t['player.tracks']} data-tip={$t['player.tracks']}
 					>
 						<Captions size={18} strokeWidth={2} />
+					</button>
+				{/if}
+
+				{#if $roomRole !== 'none' || panel === 'room'}
+					<button
+						class="icon-btn room-btn"
+						class:active={panel === 'room'}
+						class:pulse={$pendingJoins.length > 0 && panel !== 'room'}
+						onclick={() => togglePanel('room')}
+						data-panel-toggle
+						aria-label={$t['room.openPanel']} data-tip={$t['room.openPanel']}
+					>
+						<Users size={18} strokeWidth={2} />
+						{#if $pendingJoins.length > 0}
+							<span class="btn-tag">{$pendingJoins.length}</span>
+						{/if}
 					</button>
 				{/if}
 
@@ -727,6 +797,7 @@
 					class="icon-btn"
 					class:active={panel === 'video'}
 					onclick={() => togglePanel('video')}
+					data-panel-toggle
 					aria-label={$t['player.adjustments']} data-tip={$t['player.adjustments']}
 				>
 					<SlidersHorizontal size={18} strokeWidth={2} />
@@ -1159,6 +1230,34 @@
 
 	.icon-btn.small {
 		padding: 2px 4px;
+	}
+
+	.room-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		padding: 3px 9px;
+		border-radius: 12px;
+		font-size: 0.75rem;
+		background: var(--ov-chip);
+		border: 1px solid var(--ov-chip-border);
+		color: var(--ov-text);
+	}
+
+	.room-chip.warn {
+		border-color: var(--warning, #d29922);
+		color: var(--warning, #d29922);
+	}
+
+	.room-btn.pulse {
+		color: var(--warning, #d29922);
+		animation: room-pulse 1.2s ease-in-out infinite;
+	}
+
+	@keyframes room-pulse {
+		50% {
+			opacity: 0.45;
+		}
 	}
 
 	.btn-tag {
