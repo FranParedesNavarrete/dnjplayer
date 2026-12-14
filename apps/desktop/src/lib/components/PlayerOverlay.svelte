@@ -1136,9 +1136,10 @@
 		pointer-events: none;
 	}
 
-	/* Windows/Linux: the native mpv window is drawn ON TOP of the webview, so the
-	   chrome is a normal bar below the video (its wrapper in Player.svelte does
-	   the collapsing, which pushes the video area — see CLAUDE.md #2). */
+	/* Modo 'below' (ninguna plataforma soportada lo usa ya: macOS, Windows y Linux
+	   pintan el vídeo bajo el webview): la ventana de mpv queda ENCIMA del webview,
+	   así que los controles son una barra normal bajo el vídeo. Su contenedor en
+	   Player.svelte la pliega y eso desplaza el área de vídeo (CLAUDE.md #2). */
 	.player-overlay:not(.over) {
 		background: var(--bg-secondary);
 		border-top: 1px solid var(--border);

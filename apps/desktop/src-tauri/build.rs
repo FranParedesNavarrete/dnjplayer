@@ -6,6 +6,8 @@ fn main() {
     // está en `target/<perfil>/`. Para un dlopen por nombre, glibc consulta el
     // RUNPATH del objeto que llama, que es nuestro ejecutable (el plugin se enlaza
     // estáticamente en él), así que basta con apuntarlo a las dos ubicaciones.
+    // En el AppImage linuxdeploy sustituye este RUNPATH por `$ORIGIN/../lib`; por
+    // eso tauri.linux.conf.json copia además el wrapper a `usr/lib/` del AppImage.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN/../lib/dnjplayer/lib:$ORIGIN/../../lib");
     }

@@ -127,7 +127,7 @@ const OBSERVED_PROPERTIES = [
 const isMacOS = navigator.platform?.toLowerCase().includes('mac') ?? false;
 const isWindows = navigator.platform?.toLowerCase().includes('win') ?? false;
 const isLinux = navigator.platform?.toLowerCase().includes('linux') ?? false;
-/** Platforms where the video is a native surface positioned under `.video-area`. */
+/** Plataformas donde el vídeo es una superficie nativa colocada bajo `.video-area`. */
 const hasNativeSurface = isMacOS || isWindows || isLinux;
 
 /**
@@ -261,11 +261,11 @@ function buildMpvConfig(mpvLogFile: string | null, linuxSurface: number | null):
 			// Windows: wid=0 overrides the plugin's automatic HWND injection, which
 			// would embed mpv behind the webview instead of in a window we can own.
 			...(isWindows ? { 'wid': 0 } : {}),
-			// Linux: mpv renders into the offscreen X window from create_video_surface
-			// instead of the plugin's default, the Tauri window itself, where it would
-			// paint over the whole webview. `gpu-sw` lets mpv accept a software GL
-			// (llvmpipe: VMs, Xvfb, machines without a GPU driver) instead of
-			// refusing to show any video; a real GPU is still probed first.
+			// Linux: mpv renderiza en la ventana X fuera de pantalla de
+			// create_video_surface y no en la de Tauri (lo que el plugin hace por
+			// defecto), donde taparía todo el webview. `gpu-sw` hace que mpv acepte un
+			// GL por software (llvmpipe: máquinas virtuales, Xvfb, equipos sin driver
+			// de GPU) en vez de no mostrar vídeo; una GPU real se sigue probando antes.
 			...(isLinux && linuxSurface !== null ? { 'wid': linuxSurface } : {}),
 			...(isLinux ? { 'gpu-sw': 'yes' } : {}),
 			// Dev-only: mpv's own log next to ours, to see what the VO does at startup.
@@ -553,9 +553,9 @@ export async function initPlayer(): Promise<void> {
 }
 
 /**
- * Linux: XID of the window mpv must render into (see commands/linux_surface.rs).
- * null if it could not be created; mpv then falls back to the plugin's default
- * embedding, which plays but covers the controls, so the user is told.
+ * Linux: XID de la ventana donde mpv debe renderizar (ver commands/linux_surface.rs).
+ * null si no se pudo crear: mpv vuelve entonces a la incrustación por defecto del
+ * plugin, que reproduce pero tapa los controles, y por eso se avisa al usuario.
  */
 async function createLinuxSurface(): Promise<number | null> {
 	if (!isLinux) return null;
@@ -933,8 +933,8 @@ async function commitCurrentFile(url: string, title?: string): Promise<void> {
 		await attachMpvWindow();
 		log.info('[player] attachMpvWindow done, attached:', mpvWindowAttached);
 	} else if (isLinux && !mpvWindowAttached) {
-		// Linux: mpv has rendered into our window since init, nothing to attach.
-		// Only let Player.svelte push the rect, which also shows the surface.
+		// Linux: mpv renderiza en nuestra ventana desde init, no hay nada que
+		// enganchar. Solo falta que Player.svelte envíe el rect, que la muestra.
 		mpvWindowAttached = true;
 		mpvSurfaceReady.update((n) => n + 1);
 	}
