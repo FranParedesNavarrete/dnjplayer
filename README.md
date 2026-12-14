@@ -10,7 +10,7 @@ Play video from your Mega.io cloud storage *or* straight off your own drives, wi
 - **Local files** — Browse your computer and external drives, save folders as reusable libraries, and play without installing a second player. Works with no MEGAcmd and no Mega account
 - **Audio & subtitle tracks** — Pick any audio or subtitle track in files that carry several, load an external subtitle file, and set a preferred language that is applied automatically
 - **Embedded player** — libmpv-based playback with hardware decoding (`hwdec=auto-safe`), rendered by mpv's `gpu-next` output inside the app window
-- **Overlay controls** — Title, timeline and actions are drawn *over* the video and auto-hide when idle, on macOS and Windows (see [Architecture](#architecture))
+- **Overlay controls** — Title, timeline and actions are drawn *over* the video and auto-hide when idle, on macOS, Windows and Linux (see [Architecture](#architecture))
 - **Resume playback** — Files reopen where you left them, with no prompt. A position is kept between 1 s and 90% of the duration and dropped past that, so finishing a file makes the next play start over
 - **Anime4K upscaling** — Real-time GPU shaders (Mode A/B/C) with variant selection (S/M/L/VL/UL), switchable via keyboard shortcuts
 - **History & Favorites** — Track watched content with play counts, bookmark files and folders for quick access
@@ -37,20 +37,24 @@ Play video from your Mega.io cloud storage *or* straight off your own drives, wi
 
 ## Install
 
-Download the installer for your platform from the [latest release](https://github.com/FranParedesNavarrete/dnjplayer/releases/latest). The app updates itself afterwards (**Settings → Updates**).
+Download the installer for your platform from the [latest release](https://github.com/FranParedesNavarrete/dnjplayer/releases/latest). On Windows and macOS the app updates itself afterwards (**Settings → Updates**).
 
 | Platform | Download | Bundled in the app | You install |
 |---|---|---|---|
 | **Windows** (x64) | `dnjplayer_<version>_x64-setup.exe` | libmpv, Anime4K shaders | MEGAcmd — only for Mega.io |
 | **macOS** (Apple Silicon) | `dnjplayer-<version>-macOS-arm64.dmg` | libmpv and its whole dependency tree, Anime4K shaders | MEGAcmd — only for Mega.io |
+| **Linux** (x64, Debian/Ubuntu) | `dnjplayer_<version>_amd64.deb` | Anime4K shaders | libmpv (pulled in by the package as `libmpv2`); MEGAcmd — only for Mega.io |
+| **Linux** (x64, Fedora/openSUSE) | `dnjplayer-<version>-1.x86_64.rpm` | Anime4K shaders | libmpv (pulled in as `mpv-libs`); MEGAcmd — only for Mega.io |
+| **Linux** (x64, any distribution) | `dnjplayer_<version>_amd64.AppImage` | WebKitGTK, GTK, Anime4K shaders | libmpv from your distribution (`libmpv2`, `mpv-libs`, `mpv`…); MEGAcmd — only for Mega.io |
 
 That is the whole list:
 
-- **Nothing is needed to play local files.** The video engine and the shaders ship inside the app — no mpv, no Homebrew, no codec pack.
+- **Nothing is needed to play local files** on Windows and macOS. The video engine and the shaders ship inside the app — no mpv, no Homebrew, no codec pack.
+- **On Linux, libmpv comes from the distribution**, like any other system library. The `.deb` and `.rpm` declare it as a dependency, so the package manager installs it; with the AppImage, install it yourself (`sudo apt install libmpv2`, `sudo dnf install mpv-libs`, `sudo pacman -S mpv`). Only the runtime library is needed, not the `-dev` package.
 - **[MEGAcmd](https://mega.io/cmd) is needed only for Mega.io streaming.** It is MEGA's own command-line client and is not bundled; install it with MEGA's installer. dnjplayer finds it, starts it in the background and stops its WebDAV shares on exit. If it is missing, the Browse page says so and links to the download.
 - Windows uses the system **WebView2** runtime, which is part of Windows 11; on Windows 10 the installer fetches it if it is not there.
-
-There is no Linux package yet — on Linux, build from source.
+- **Linux runs on X11.** On a Wayland session the app goes through XWayland (it sets `GDK_BACKEND=x11` itself unless you set it), because the video surface under the controls is an X11 technique (see [Architecture](#architecture)). With NVIDIA's proprietary driver it also turns off WebKitGTK's DMA-BUF renderer, which otherwise leaves the window blank.
+- **Linux updates are manual for now**: install the new package over the old one. The in-app updater covers Windows and macOS.
 
 ## Building from source
 
@@ -97,16 +101,22 @@ bash apps/desktop/scripts/setup-libmpv.sh
 
 ### Linux
 
+Tauri's own [Linux prerequisites](https://v2.tauri.app/start/prerequisites/#linux) plus the libmpv runtime. libmpv is opened at runtime (`libmpv.so.2`), so its `-dev` package is not needed to build.
+
 ```bash
 # Debian/Ubuntu
-sudo apt install libmpv-dev
+sudo apt install build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev \
+  libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libmpv2
 
 # Fedora
-sudo dnf install mpv-libs-devel
+sudo dnf install webkit2gtk4.1-devel openssl-devel libappindicator-gtk3-devel \
+  librsvg2-devel libxdo-devel mpv-libs
 
 # Arch
-sudo pacman -S mpv
+sudo pacman -S webkit2gtk-4.1 base-devel openssl libappindicator-gtk3 librsvg xdotool mpv
 ```
+
+Rust comes from `rustup`; `rust-toolchain.toml` pins the version and rustup installs it on the first build.
 
 ## Quick Start
 
@@ -120,6 +130,9 @@ pnpm install
 
 # Windows only: download libmpv-2.dll (~30MB compressed)
 bash apps/desktop/scripts/setup-libmpv.sh
+
+# Linux only: libmpv from the distribution (see Building from source)
+sudo apt install libmpv2
 
 # Run in development mode
 pnpm tauri dev
@@ -154,7 +167,8 @@ leaves a trace. The log captures both the Rust side and the webview console, at
 5 MiB.
 
 - **macOS** — `~/Library/Logs/com.dnjplayer.app/dnjplayer.log`
-- **Windows / Linux** — `dnjplayer.log` in the per-app log directory Tauri
+- **Linux** — `~/.local/share/com.dnjplayer.app/logs/dnjplayer.log`
+- **Windows** — `dnjplayer.log` in the per-app log directory Tauri
   resolves for the platform (`app_log_dir`)
 
 In development the same output also goes to stdout, so `pnpm tauri dev` shows it
@@ -188,6 +202,14 @@ Signed releases with auto-update metadata go through `pnpm release:macos` and `s
 ```bash
 pnpm tauri build
 ```
+
+Produces a `.deb`, an `.rpm` and an `.AppImage`. The build ends with an error after the three bundles when `TAURI_SIGNING_PRIVATE_KEY` is not set, because the updater artifacts cannot be signed; for a local build skip them:
+
+```bash
+pnpm tauri build -c '{"bundle":{"createUpdaterArtifacts":false}}'
+```
+
+`libmpv-wrapper.so` and the shaders go into the packages as resources; libmpv itself is a package dependency (see [Install](#install)).
 
 Output binaries:
 
@@ -316,7 +338,7 @@ Then, for either source:
 │  ┌────────▼───────────────────────┴────────┐ │
 │  │  Rust Backend                           │ │
 │  │  • MEGAcmd process mgmt                │ │
-│  │  • NSWindow / Win32 child window APIs   │ │
+│  │  • NSWindow / Win32 / X11 surface APIs  │ │
 │  │  • SQLite database                      │ │
 │  └────────────────┬────────────────────────┘ │
 └───────────────────┼─────────────────────────-┘
@@ -336,7 +358,14 @@ On both, mpv's window sits *below* the transparent webview, and while a video pl
 
 On both, the surface is kept in sync by a `ResizeObserver` on the video area plus window resize/scroll listeners — not by a `requestAnimationFrame` loop.
 
-On **Linux**, tauri-plugin-libmpv handles embedding natively via `wid`.
+On **Linux** (X11, and Wayland through XWayland) the same layering is built with X11 extensions, because X never blends a child window with its parent: a child always paints over it, which would put the video over the controls.
+
+- mpv gets, as `wid`, a child X window of the Tauri window and renders there with its normal output (`gpu-next`).
+- That window is redirected **offscreen** with XComposite, so the X server keeps its pixels in a pixmap instead of putting them on screen.
+- XDamage reports every new frame, and the GTK window paints the pixmap at the video area *under* what the transparent webview has drawn (Cairo `DEST_OVER`). The compositing happens inside the app, so no compositing window manager is needed.
+- The window has an empty input shape, so the mouse over the video reaches the webview.
+
+The code lives in `src-tauri/src/commands/linux_surface.rs`.
 
 ## Security
 
@@ -350,6 +379,7 @@ On **Linux**, tauri-plugin-libmpv handles embedding natively via `wid`.
 - MEGAcmd passes credentials via CLI arguments (visible in the process list) — this is a MEGAcmd design constraint. The app never puts command arguments into log lines or user-visible error messages: they are redacted to the subcommand plus an argument count (`login <2 args>`)
 - WebDAV traffic between the app and MEGAcmd is unencrypted HTTP on localhost
 - `macOSPrivateApi: true` is required for window transparency and child window management
+- Linux needs X11 (XWayland on Wayland sessions) for the video surface; the app selects it by itself
 
 ## License
 
