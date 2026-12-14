@@ -1062,6 +1062,8 @@ name = "dnjplayer"
 version = "0.1.0"
 dependencies = [
  "data-encoding",
+ "gdkx11",
+ "gtk",
  "hmac",
  "iroh",
  "iroh-tickets",
@@ -1085,6 +1087,7 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "windows 0.58.0",
+ "x11",
 ]
 
 [[package]]

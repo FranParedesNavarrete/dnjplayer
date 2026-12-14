@@ -34,6 +34,9 @@ use std::sync::Mutex;
 /// (x, y, width, height) in AppKit screen coordinates. `NSRect` is not `Send`,
 /// hence the tuple.
 #[derive(Default)]
+// Solo macOS lee estos campos; en el resto el estado existe para que `manage` y el
+// comando sean iguales en todas las plataformas.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct ImmersiveState {
     pub saved_frame: Mutex<Option<(f64, f64, f64, f64)>>,
     /// Whether immersive mode is on right now. `do_resize_mpv_macos` reads this:

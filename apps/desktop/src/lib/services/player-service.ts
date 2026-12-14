@@ -126,6 +126,9 @@ const OBSERVED_PROPERTIES = [
 
 const isMacOS = navigator.platform?.toLowerCase().includes('mac') ?? false;
 const isWindows = navigator.platform?.toLowerCase().includes('win') ?? false;
+const isLinux = navigator.platform?.toLowerCase().includes('linux') ?? false;
+/** Platforms where the video is a native surface positioned under `.video-area`. */
+const hasNativeSurface = isMacOS || isWindows || isLinux;
 
 /**
  * Render profile — options that shape image quality and output timing.
@@ -215,7 +218,7 @@ const RENDER_OPTIONS = {
  * language preferences are read at init time rather than at module load time.
  * `mpvLogFile` is a dev-only diagnostic.
  */
-function buildMpvConfig(mpvLogFile: string | null): MpvConfig {
+function buildMpvConfig(mpvLogFile: string | null, linuxSurface: number | null): MpvConfig {
 	const alang = get(preferredAudioLang);
 	const slang = get(preferredSubtitleLang);
 	return {
@@ -258,6 +261,13 @@ function buildMpvConfig(mpvLogFile: string | null): MpvConfig {
 			// Windows: wid=0 overrides the plugin's automatic HWND injection, which
 			// would embed mpv behind the webview instead of in a window we can own.
 			...(isWindows ? { 'wid': 0 } : {}),
+			// Linux: mpv renders into the offscreen X window from create_video_surface
+			// instead of the plugin's default, the Tauri window itself, where it would
+			// paint over the whole webview. `gpu-sw` lets mpv accept a software GL
+			// (llvmpipe: VMs, Xvfb, machines without a GPU driver) instead of
+			// refusing to show any video; a real GPU is still probed first.
+			...(isLinux && linuxSurface !== null ? { 'wid': linuxSurface } : {}),
+			...(isLinux ? { 'gpu-sw': 'yes' } : {}),
 			// Dev-only: mpv's own log next to ours, to see what the VO does at startup.
 			...(mpvLogFile ? { 'log-file': mpvLogFile, 'msg-level': 'all=v' } : {}),
 		},
@@ -542,8 +552,26 @@ export async function initPlayer(): Promise<void> {
 	return initPromise;
 }
 
+/**
+ * Linux: XID of the window mpv must render into (see commands/linux_surface.rs).
+ * null if it could not be created; mpv then falls back to the plugin's default
+ * embedding, which plays but covers the controls, so the user is told.
+ */
+async function createLinuxSurface(): Promise<number | null> {
+	if (!isLinux) return null;
+	try {
+		return await invoke<number>('create_video_surface');
+	} catch (e) {
+		log.error('[player] Could not create the Linux video surface:', e);
+		notify('error', get(t)['player.error.attachFailed'], {
+			detail: e instanceof Error ? e.message : String(e)
+		});
+		return null;
+	}
+}
+
 async function doInitPlayer(): Promise<void> {
-	const mpvConfig = buildMpvConfig(await devMpvLogFile());
+	const mpvConfig = buildMpvConfig(await devMpvLogFile(), await createLinuxSurface());
 	log.info('[player] Initializing mpv with config:', JSON.stringify(mpvConfig.initialOptions));
 	try {
 		await init(mpvConfig);
@@ -757,7 +785,7 @@ function reportLoadFailure(detail: string): void {
 	stopPositionTimer();
 	currentResumeTarget = null;
 	playerActive.set(false);
-	if (isMacOS || isWindows) hideMpvOverlay().catch(() => {});
+	if (hasNativeSurface) hideMpvOverlay().catch(() => {});
 	notify('error', get(t)['player.error.loadFailed'], { detail, persistent: true });
 }
 
@@ -904,6 +932,11 @@ async function commitCurrentFile(url: string, title?: string): Promise<void> {
 		log.info('[player] Starting mpv window attach...');
 		await attachMpvWindow();
 		log.info('[player] attachMpvWindow done, attached:', mpvWindowAttached);
+	} else if (isLinux && !mpvWindowAttached) {
+		// Linux: mpv has rendered into our window since init, nothing to attach.
+		// Only let Player.svelte push the rect, which also shows the surface.
+		mpvWindowAttached = true;
+		mpvSurfaceReady.update((n) => n + 1);
 	}
 
 	// Apply Anime4K shaders based on user's saved preference (silently)
@@ -940,7 +973,7 @@ export class PlaybackBlockedError extends Error {
 }
 
 export async function loadVideo(url: string, title?: string, opts: LoadVideoOptions = {}): Promise<void> {
-	log.info('[player] loadVideo called:', { url, title, initialized, isMacOS, isWindows });
+	log.info('[player] loadVideo called:', { url, title, initialized, isMacOS, isWindows, isLinux });
 
 	// The interceptor (room guest) has already told the user why.
 	if (!opts.bypassInterceptor && intercepted({ kind: 'load' })) throw new PlaybackBlockedError();
@@ -1034,7 +1067,7 @@ async function attachMpvWindow(): Promise<void> {
  * Called by Player.svelte whenever the `.video-area` layout changes.
  */
 export async function resizeMpvOverlay(x: number, y: number, width: number, height: number): Promise<void> {
-	if (!(isMacOS || isWindows) || !mpvWindowAttached) return;
+	if (!hasNativeSurface || !mpvWindowAttached) return;
 	try {
 		await invoke('resize_mpv_window', { x, y, width, height });
 	} catch (e) {
@@ -1047,7 +1080,7 @@ export async function resizeMpvOverlay(x: number, y: number, width: number, heig
  * Used when stopping or navigating away from the player.
  */
 export async function hideMpvOverlay(): Promise<void> {
-	if (!(isMacOS || isWindows)) return;
+	if (!hasNativeSurface) return;
 	mpvWindowAttached = false;
 	// The pause below persists the position; after that the periodic tick has
 	// nothing left to do and would keep writing every 15 s for the rest of the
@@ -1075,7 +1108,7 @@ export async function hideMpvOverlay(): Promise<void> {
  * the surface as part of the resize.
  */
 export function showMpvOverlay(): void {
-	if (!(isMacOS || isWindows)) return;
+	if (!hasNativeSurface) return;
 	if (!initialized) return;
 	mpvWindowAttached = true;
 }
@@ -1086,7 +1119,7 @@ export function showMpvOverlay(): void {
  * behind the user's back while the player is hidden.
  */
 export function isVideoSurfaceShown(): boolean {
-	if (!(isMacOS || isWindows)) return get(playerActive);
+	if (!hasNativeSurface) return get(playerActive);
 	return mpvWindowAttached;
 }
 
@@ -1107,7 +1140,7 @@ export async function stopVideo(): Promise<void> {
 	mpvWindowAttached = false;
 	playerActive.set(false);
 	// Now safely hide the mpv window
-	if ((isMacOS || isWindows) && wasAttached) {
+	if (hasNativeSurface && wasAttached) {
 		await hideMpvOverlay();
 	}
 	await command('stop', []);

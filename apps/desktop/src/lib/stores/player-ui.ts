@@ -15,24 +15,28 @@ export const playlistIndex = writable<number>(0);
 
 /**
  * Where the player chrome can be drawn — the SINGLE source of truth for the
- * macOS/Windows fork. Nothing else in the UI may sniff the platform for layout.
+ * platform fork. Nothing else in the UI may sniff the platform for layout.
  *
  * 'over'  — the DOM paints ABOVE the video. macOS (mpv's NSWindow is a child
- *           window ordered `NSWindowBelow` the webview) and Windows (mpv's HWND
- *           is a child kept at `HWND_BOTTOM`, under the WebView2 child window),
- *           both with `html.video-hole` making the webview see-through. The
- *           overlay can float on the video, and showing/hiding it must NOT
- *           change the `.video-area` rectangle.
- * 'below' — the native mpv window paints ABOVE the webview (Linux, until its
- *           own spike lands). Anything absolutely positioned over
- *           `.video-area` would simply be invisible, and mpv swallows the mouse
- *           there, so the chrome has to be a sibling bar that pushes the video
- *           area up (see CLAUDE.md hard constraint #2).
+ *           window ordered `NSWindowBelow` the webview), Windows (mpv's HWND
+ *           is a child kept at `HWND_BOTTOM`, under the WebView2 child window)
+ *           and Linux (mpv renders into an offscreen X window whose pixmap GTK
+ *           paints under the webview, see commands/linux_surface.rs), all with
+ *           `html.video-hole` making the webview see-through. The overlay can
+ *           float on the video, and showing/hiding it must NOT change the
+ *           `.video-area` rectangle.
+ * 'below' — the native mpv window paints ABOVE the webview (any other
+ *           platform). Anything absolutely positioned over `.video-area` would
+ *           simply be invisible, and mpv swallows the mouse there, so the chrome
+ *           has to be a sibling bar that pushes the video area up (see
+ *           CLAUDE.md hard constraint #2).
  */
 export type ChromeMode = 'over' | 'below';
 const platformName = browser ? (navigator.platform?.toLowerCase() ?? '') : '';
 export const chromeMode: ChromeMode =
-	platformName.includes('mac') || platformName.includes('win') ? 'over' : 'below';
+	platformName.includes('mac') || platformName.includes('win') || platformName.includes('linux')
+		? 'over'
+		: 'below';
 export const chromeOverVideo = chromeMode === 'over';
 
 /**

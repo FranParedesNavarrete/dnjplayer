@@ -84,7 +84,30 @@ pub struct MpvWindowState {
     pub mac_mpv_window: Mutex<Option<isize>>,
 }
 
+/// Linux: entorno que hay que fijar antes de que arranque GTK.
+#[cfg(target_os = "linux")]
+fn prepare_linux_env() {
+    // La superficie de vídeo (commands/linux_surface.rs) es X11: en una sesión
+    // Wayland la app va por XWayland. Solo si nadie lo ha fijado ya, para que
+    // `GDK_BACKEND=wayland` siga sirviendo para probar.
+    if std::env::var_os("GDK_BACKEND").is_none() {
+        std::env::set_var("GDK_BACKEND", "x11");
+    }
+    // Con el driver propietario de NVIDIA el renderer DMA-BUF de WebKitGTK deja la
+    // ventana en blanco (fallo conocido de las apps Tauri). Mismo criterio: solo si
+    // el usuario no ha decidido otra cosa.
+    if std::path::Path::new("/proc/driver/nvidia/version").exists()
+        && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+    {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+}
+
 pub fn run() {
+    // Antes de cualquier hilo: set_var no es seguro con otros hilos leyendo el entorno.
+    #[cfg(target_os = "linux")]
+    prepare_linux_env();
+
     let migrations = vec![
         Migration {
             version: 1,
@@ -187,6 +210,7 @@ pub fn run() {
             commands::player::hide_mpv_window,
             commands::player::restore_app_icon,
             commands::player::shader_dir,
+            commands::player::create_video_surface,
             commands::fullscreen::set_immersive_fullscreen,
             commands::player::get_cursor_pos,
             commands::player::dev_smoke_play_path,
