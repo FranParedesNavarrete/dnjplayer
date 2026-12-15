@@ -122,6 +122,9 @@ const OBSERVED_PROPERTIES = [
 	// controller) and the UI could disagree.
 	['mute', 'flag'],
 	['media-title', 'string', 'none'],
+	// VO que mpv ha acabado usando. En Linux `vo` es una lista con alternativa
+	// (ver buildMpvConfig): hay que saber si quedó gpu-next o x11 para Anime4K.
+	['current-vo', 'string', 'none'],
 ] as const satisfies MpvObservableProperty[];
 
 const isMacOS = navigator.platform?.toLowerCase().includes('mac') ?? false;
@@ -263,11 +266,16 @@ function buildMpvConfig(mpvLogFile: string | null, linuxSurface: number | null):
 			...(isWindows ? { 'wid': 0 } : {}),
 			// Linux: mpv renderiza en la ventana X fuera de pantalla de
 			// create_video_surface y no en la de Tauri (lo que el plugin hace por
-			// defecto), donde taparía todo el webview. `gpu-sw` hace que mpv acepte un
-			// GL por software (llvmpipe: máquinas virtuales, Xvfb, equipos sin driver
-			// de GPU) en vez de no mostrar vídeo; una GPU real se sigue probando antes.
+			// defecto), donde taparía todo el webview.
 			...(isLinux && linuxSurface !== null ? { 'wid': linuxSurface } : {}),
-			...(isLinux ? { 'gpu-sw': 'yes' } : {}),
+			// Linux: con una GPU real mpv usa gpu-next como en el resto. Con GL por
+			// software (llvmpipe: máquinas virtuales, Xvfb, equipos sin driver de GPU)
+			// gpu-next rechaza el contexto y mpv pasa a x11, que escala por CPU.
+			// Medido en Xvfb con un 1080p H.264 (2026-12-15): gpu-next forzado con
+			// `gpu-sw=yes` reproducía a 0,12x incluso sin Anime4K, unos 0,4 fps
+			// mostrados; x11 va a tiempo real. Anime4K no existe en x11, ver
+			// applyVoCapabilities.
+			...(isLinux ? { 'vo': `${RENDER_OPTIONS.vo},x11` } : {}),
 			// Dev-only: mpv's own log next to ours, to see what the VO does at startup.
 			...(mpvLogFile ? { 'log-file': mpvLogFile, 'msg-level': 'all=v' } : {}),
 		},
@@ -670,6 +678,10 @@ async function doInitPlayer(): Promise<void> {
 					break;
 				case 'media-title':
 					mediaTitle.set(typeof data === 'string' ? data : null);
+					break;
+				case 'current-vo':
+					currentVo = typeof data === 'string' && data !== '' ? data : null;
+					void applyVoCapabilities();
 					break;
 				case 'eof-reached':
 					// Reliable end-of-file signal (keep-open pauses at EOF). Advance
@@ -1599,8 +1611,41 @@ async function getShaderDir(): Promise<string | null> {
 	}
 }
 
+/** VO activo según mpv (`current-vo`); null hasta que se inicializa con un vídeo. */
+let currentVo: string | null = null;
+let gpuRequiredNoticeShown = false;
+
+/** Anime4K son shaders GLSL: solo existen con los VO de OpenGL/Vulkan. */
+function voRunsShaders(): boolean {
+	return currentVo === null || currentVo === 'gpu' || currentVo === 'gpu-next';
+}
+
+/**
+ * Si mpv cayó a un VO sin shaders (x11 en Linux con GL por software), desactiva
+ * Anime4K y lo dice una vez, en vez de dejar la UI anunciando un modo que no se
+ * aplica.
+ */
+async function applyVoCapabilities(): Promise<void> {
+	if (voRunsShaders()) return;
+	log.info(`[player] VO "${currentVo}" cannot run GLSL shaders; Anime4K is off`);
+	if (get(activeShaderMode) !== 'off') {
+		activeShaderMode.set('off');
+		await setProperty('glsl-shaders', '').catch(() => {});
+	}
+	if (!gpuRequiredNoticeShown) {
+		gpuRequiredNoticeShown = true;
+		notify('info', get(t)['player.anime4kNeedsGpu']);
+	}
+}
+
 export async function loadShaderPreset(mode: ShaderMode, variant: ShaderVariant, showOsd = true): Promise<void> {
 	if (!initialized) return;
+
+	if (mode !== 'off' && !voRunsShaders()) {
+		activeShaderMode.set('off');
+		if (showOsd) notify('info', get(t)['player.anime4kNeedsGpu']);
+		return;
+	}
 
 	if (mode === 'off') {
 		await setProperty('glsl-shaders', '');

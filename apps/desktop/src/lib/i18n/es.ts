@@ -90,6 +90,7 @@ export const es: Record<string, string> = {
 	'player.contrast': 'Contraste',
 	'player.gamma': 'Gamma',
 	'player.shadersMissing': 'No se encontraron los shaders de Anime4K. El reescalado queda desactivado.',
+	'player.anime4kNeedsGpu': 'Anime4K necesita renderizado por GPU. Este equipo renderiza el vídeo por software, así que el reescalado queda desactivado.',
 	'player.saturation': 'Saturacion',
 	'player.reset': 'Restablecer',
 	'player.next': 'Siguiente (N)',

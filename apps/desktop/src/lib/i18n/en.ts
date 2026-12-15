@@ -90,6 +90,7 @@ export const en: Record<string, string> = {
 	'player.contrast': 'Contrast',
 	'player.gamma': 'Gamma',
 	'player.shadersMissing': 'The Anime4K shaders could not be found. Upscaling is disabled.',
+	'player.anime4kNeedsGpu': 'Anime4K needs GPU rendering. This system renders video in software, so upscaling is off.',
 	'player.saturation': 'Saturation',
 	'player.reset': 'Reset',
 	'player.next': 'Next (N)',

@@ -107,6 +107,8 @@ struct Surface {
     /// Pixmap fuera de pantalla del contenedor y la superficie cairo sobre él. Cada
     /// redimensionado los invalida: X reserva un pixmap nuevo para el nuevo tamaño.
     pixmap: Option<(xlib::Pixmap, gtk::cairo::Surface)>,
+    /// Copia ARGB del fotograma, reutilizada mientras no cambie el tamaño (ver `paint`).
+    argb: Option<gtk::cairo::Surface>,
     rect: Option<Rect>,
     visible: bool,
 }
@@ -219,6 +221,7 @@ pub fn create(app: &tauri::AppHandle) -> Result<i64, String> {
             damage_event,
             size: (1, 1),
             pixmap: None,
+            argb: None,
             rect: None,
             visible: false,
         })
@@ -298,24 +301,36 @@ impl Surface {
             return;
         };
         let scale = self.window.scale_factor().max(1) as f64;
-        let Some(source) = self.ensure_pixmap(scale) else {
+        if self.ensure_pixmap(scale).is_none() {
+            return;
+        }
+        // Intermedia ARGB del tamaño del contenedor (píxeles de dispositivo; hereda
+        // la escala del destino). Se crea una vez por tamaño: un `push_group` por
+        // fotograma reservaba un pixmap nuevo en el servidor X cada vez.
+        if self.argb.is_none() {
+            self.argb = cr
+                .target()
+                .create_similar(gtk::cairo::Content::ColorAlpha, self.size.0 as i32, self.size.1 as i32)
+                .ok();
+        }
+        let (Some((_, source)), Some(argb)) = (self.pixmap.as_ref(), self.argb.as_ref()) else {
             return;
         };
         let _ = cr.save();
         // DEST_OVER compone por DEBAJO de lo que ya hay: donde el webview dejó alfa
         // 0 (el agujero de `.video-area`) aparece el vídeo, donde es opaco no cambia
         // nada, y los degradados semitransparentes de los controles se mezclan con
-        // la imagen, igual que en macOS y Windows. El vídeo pasa antes por un grupo
-        // ARGB: con el pixmap xlib (24 bits) directamente como fuente, cairo no
-        // pinta nada con DEST_OVER (medido en Xvfb); con OVER sí.
-        cr.push_group_with_content(gtk::cairo::Content::ColorAlpha);
-        if cr.set_source_surface(source, rect.x, rect.y).is_ok() {
-            cr.rectangle(rect.x, rect.y, rect.width, rect.height);
-            let _ = cr.fill();
+        // la imagen, igual que en macOS y Windows. El vídeo pasa antes por la
+        // intermedia ARGB: con el pixmap xlib (24 bits) directamente como fuente,
+        // cairo no pinta nada con DEST_OVER (medido en Xvfb); con OVER sí.
+        if let Ok(copy) = gtk::cairo::Context::new(argb) {
+            copy.set_operator(gtk::cairo::Operator::Source);
+            if copy.set_source_surface(source, 0.0, 0.0).is_ok() {
+                let _ = copy.paint();
+            }
         }
-        if let Ok(video) = cr.pop_group() {
-            cr.set_operator(gtk::cairo::Operator::DestOver);
-            let _ = cr.set_source(&video);
+        cr.set_operator(gtk::cairo::Operator::DestOver);
+        if cr.set_source_surface(argb, rect.x, rect.y).is_ok() {
             cr.rectangle(rect.x, rect.y, rect.width, rect.height);
             let _ = cr.fill();
         }
@@ -355,6 +370,7 @@ impl Surface {
     }
 
     fn release_pixmap(&mut self) {
+        self.argb = None;
         if let Some((pixmap, surface)) = self.pixmap.take() {
             surface.finish();
             unsafe { xlib::XFreePixmap(self.display, pixmap) };
