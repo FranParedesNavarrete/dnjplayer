@@ -122,10 +122,16 @@ const OBSERVED_PROPERTIES = [
 	// controller) and the UI could disagree.
 	['mute', 'flag'],
 	['media-title', 'string', 'none'],
+	// VO que mpv ha acabado usando. En Linux `vo` es una lista con alternativa
+	// (ver buildMpvConfig): hay que saber si quedó gpu-next o x11 para Anime4K.
+	['current-vo', 'string', 'none'],
 ] as const satisfies MpvObservableProperty[];
 
 const isMacOS = navigator.platform?.toLowerCase().includes('mac') ?? false;
 const isWindows = navigator.platform?.toLowerCase().includes('win') ?? false;
+const isLinux = navigator.platform?.toLowerCase().includes('linux') ?? false;
+/** Plataformas donde el vídeo es una superficie nativa colocada bajo `.video-area`. */
+const hasNativeSurface = isMacOS || isWindows || isLinux;
 
 /**
  * Render profile — options that shape image quality and output timing.
@@ -215,7 +221,7 @@ const RENDER_OPTIONS = {
  * language preferences are read at init time rather than at module load time.
  * `mpvLogFile` is a dev-only diagnostic.
  */
-function buildMpvConfig(mpvLogFile: string | null): MpvConfig {
+function buildMpvConfig(mpvLogFile: string | null, linuxSurface: number | null): MpvConfig {
 	const alang = get(preferredAudioLang);
 	const slang = get(preferredSubtitleLang);
 	return {
@@ -258,6 +264,18 @@ function buildMpvConfig(mpvLogFile: string | null): MpvConfig {
 			// Windows: wid=0 overrides the plugin's automatic HWND injection, which
 			// would embed mpv behind the webview instead of in a window we can own.
 			...(isWindows ? { 'wid': 0 } : {}),
+			// Linux: mpv renderiza en la ventana X fuera de pantalla de
+			// create_video_surface y no en la de Tauri (lo que el plugin hace por
+			// defecto), donde taparía todo el webview.
+			...(isLinux && linuxSurface !== null ? { 'wid': linuxSurface } : {}),
+			// Linux: con una GPU real mpv usa gpu-next como en el resto. Con GL por
+			// software (llvmpipe: máquinas virtuales, Xvfb, equipos sin driver de GPU)
+			// gpu-next rechaza el contexto y mpv pasa a x11, que escala por CPU.
+			// Medido en Xvfb con un 1080p H.264 (2026-12-15): gpu-next forzado con
+			// `gpu-sw=yes` reproducía a 0,12x incluso sin Anime4K, unos 0,4 fps
+			// mostrados; x11 va a tiempo real. Anime4K no existe en x11, ver
+			// applyVoCapabilities.
+			...(isLinux ? { 'vo': `${RENDER_OPTIONS.vo},x11` } : {}),
 			// Dev-only: mpv's own log next to ours, to see what the VO does at startup.
 			...(mpvLogFile ? { 'log-file': mpvLogFile, 'msg-level': 'all=v' } : {}),
 		},
@@ -542,8 +560,26 @@ export async function initPlayer(): Promise<void> {
 	return initPromise;
 }
 
+/**
+ * Linux: XID de la ventana donde mpv debe renderizar (ver commands/linux_surface.rs).
+ * null si no se pudo crear: mpv vuelve entonces a la incrustación por defecto del
+ * plugin, que reproduce pero tapa los controles, y por eso se avisa al usuario.
+ */
+async function createLinuxSurface(): Promise<number | null> {
+	if (!isLinux) return null;
+	try {
+		return await invoke<number>('create_video_surface');
+	} catch (e) {
+		log.error('[player] Could not create the Linux video surface:', e);
+		notify('error', get(t)['player.error.attachFailed'], {
+			detail: e instanceof Error ? e.message : String(e)
+		});
+		return null;
+	}
+}
+
 async function doInitPlayer(): Promise<void> {
-	const mpvConfig = buildMpvConfig(await devMpvLogFile());
+	const mpvConfig = buildMpvConfig(await devMpvLogFile(), await createLinuxSurface());
 	log.info('[player] Initializing mpv with config:', JSON.stringify(mpvConfig.initialOptions));
 	try {
 		await init(mpvConfig);
@@ -642,6 +678,10 @@ async function doInitPlayer(): Promise<void> {
 					break;
 				case 'media-title':
 					mediaTitle.set(typeof data === 'string' ? data : null);
+					break;
+				case 'current-vo':
+					currentVo = typeof data === 'string' && data !== '' ? data : null;
+					void applyVoCapabilities();
 					break;
 				case 'eof-reached':
 					// Reliable end-of-file signal (keep-open pauses at EOF). Advance
@@ -757,7 +797,7 @@ function reportLoadFailure(detail: string): void {
 	stopPositionTimer();
 	currentResumeTarget = null;
 	playerActive.set(false);
-	if (isMacOS || isWindows) hideMpvOverlay().catch(() => {});
+	if (hasNativeSurface) hideMpvOverlay().catch(() => {});
 	notify('error', get(t)['player.error.loadFailed'], { detail, persistent: true });
 }
 
@@ -904,6 +944,11 @@ async function commitCurrentFile(url: string, title?: string): Promise<void> {
 		log.info('[player] Starting mpv window attach...');
 		await attachMpvWindow();
 		log.info('[player] attachMpvWindow done, attached:', mpvWindowAttached);
+	} else if (isLinux && !mpvWindowAttached) {
+		// Linux: mpv renderiza en nuestra ventana desde init, no hay nada que
+		// enganchar. Solo falta que Player.svelte envíe el rect, que la muestra.
+		mpvWindowAttached = true;
+		mpvSurfaceReady.update((n) => n + 1);
 	}
 
 	// Apply Anime4K shaders based on user's saved preference (silently)
@@ -940,7 +985,7 @@ export class PlaybackBlockedError extends Error {
 }
 
 export async function loadVideo(url: string, title?: string, opts: LoadVideoOptions = {}): Promise<void> {
-	log.info('[player] loadVideo called:', { url, title, initialized, isMacOS, isWindows });
+	log.info('[player] loadVideo called:', { url, title, initialized, isMacOS, isWindows, isLinux });
 
 	// The interceptor (room guest) has already told the user why.
 	if (!opts.bypassInterceptor && intercepted({ kind: 'load' })) throw new PlaybackBlockedError();
@@ -1034,7 +1079,7 @@ async function attachMpvWindow(): Promise<void> {
  * Called by Player.svelte whenever the `.video-area` layout changes.
  */
 export async function resizeMpvOverlay(x: number, y: number, width: number, height: number): Promise<void> {
-	if (!(isMacOS || isWindows) || !mpvWindowAttached) return;
+	if (!hasNativeSurface || !mpvWindowAttached) return;
 	try {
 		await invoke('resize_mpv_window', { x, y, width, height });
 	} catch (e) {
@@ -1047,7 +1092,7 @@ export async function resizeMpvOverlay(x: number, y: number, width: number, heig
  * Used when stopping or navigating away from the player.
  */
 export async function hideMpvOverlay(): Promise<void> {
-	if (!(isMacOS || isWindows)) return;
+	if (!hasNativeSurface) return;
 	mpvWindowAttached = false;
 	// The pause below persists the position; after that the periodic tick has
 	// nothing left to do and would keep writing every 15 s for the rest of the
@@ -1075,7 +1120,7 @@ export async function hideMpvOverlay(): Promise<void> {
  * the surface as part of the resize.
  */
 export function showMpvOverlay(): void {
-	if (!(isMacOS || isWindows)) return;
+	if (!hasNativeSurface) return;
 	if (!initialized) return;
 	mpvWindowAttached = true;
 }
@@ -1086,7 +1131,7 @@ export function showMpvOverlay(): void {
  * behind the user's back while the player is hidden.
  */
 export function isVideoSurfaceShown(): boolean {
-	if (!(isMacOS || isWindows)) return get(playerActive);
+	if (!hasNativeSurface) return get(playerActive);
 	return mpvWindowAttached;
 }
 
@@ -1107,7 +1152,7 @@ export async function stopVideo(): Promise<void> {
 	mpvWindowAttached = false;
 	playerActive.set(false);
 	// Now safely hide the mpv window
-	if ((isMacOS || isWindows) && wasAttached) {
+	if (hasNativeSurface && wasAttached) {
 		await hideMpvOverlay();
 	}
 	await command('stop', []);
@@ -1566,8 +1611,41 @@ async function getShaderDir(): Promise<string | null> {
 	}
 }
 
+/** VO activo según mpv (`current-vo`); null hasta que se inicializa con un vídeo. */
+let currentVo: string | null = null;
+let gpuRequiredNoticeShown = false;
+
+/** Anime4K son shaders GLSL: solo existen con los VO de OpenGL/Vulkan. */
+function voRunsShaders(): boolean {
+	return currentVo === null || currentVo === 'gpu' || currentVo === 'gpu-next';
+}
+
+/**
+ * Si mpv cayó a un VO sin shaders (x11 en Linux con GL por software), desactiva
+ * Anime4K y lo dice una vez, en vez de dejar la UI anunciando un modo que no se
+ * aplica.
+ */
+async function applyVoCapabilities(): Promise<void> {
+	if (voRunsShaders()) return;
+	log.info(`[player] VO "${currentVo}" cannot run GLSL shaders; Anime4K is off`);
+	if (get(activeShaderMode) !== 'off') {
+		activeShaderMode.set('off');
+		await setProperty('glsl-shaders', '').catch(() => {});
+	}
+	if (!gpuRequiredNoticeShown) {
+		gpuRequiredNoticeShown = true;
+		notify('info', get(t)['player.anime4kNeedsGpu']);
+	}
+}
+
 export async function loadShaderPreset(mode: ShaderMode, variant: ShaderVariant, showOsd = true): Promise<void> {
 	if (!initialized) return;
+
+	if (mode !== 'off' && !voRunsShaders()) {
+		activeShaderMode.set('off');
+		if (showOsd) notify('info', get(t)['player.anime4kNeedsGpu']);
+		return;
+	}
 
 	if (mode === 'off') {
 		await setProperty('glsl-shaders', '');

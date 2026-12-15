@@ -281,9 +281,9 @@
 		{/if}
 	</div>
 
-	<!-- 'below' mode (Linux): the chrome is a bar BELOW the video that pushes it
-	     up, and auto-hiding collapses it (the ResizeObserver then re-syncs the
-	     surface). -->
+	<!-- Modo 'below' (plataformas sin superficie nativa bajo el webview): los
+	     controles son una barra DEBAJO del vídeo que lo empuja hacia arriba, y al
+	     ocultarse se pliegan (el ResizeObserver vuelve a sincronizar la superficie). -->
 	{#if !chromeOverVideo && $playerActive}
 		<div
 			class="controls-wrapper"

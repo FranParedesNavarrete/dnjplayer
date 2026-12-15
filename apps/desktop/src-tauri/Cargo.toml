@@ -46,5 +46,12 @@ windows = { version = "0.58", features = [
     "Win32_Storage_FileSystem",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Superficie de vídeo bajo el webview en X11 (ver commands/linux_surface.rs). Las
+# mismas versiones que ya arrastra Tauri: no añaden nada nuevo al árbol.
+gtk = "0.18"
+gdkx11 = "0.18"
+x11 = { version = "2.21", features = ["xlib"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

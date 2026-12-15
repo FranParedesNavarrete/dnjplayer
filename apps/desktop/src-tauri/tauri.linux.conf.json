@@ -1,7 +1,26 @@
 {
   "bundle": {
+    "shortDescription": "Desktop player for Mega.io and local files, with Anime4K upscaling",
+    "longDescription": "Desktop multimedia player with Mega.io streaming, local file playback and real-time Anime4K upscaling, built on libmpv.",
     "resources": {
-      "lib/**/*": "lib/"
+      "lib/*.so": "lib/"
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libmpv2"
+        ]
+      },
+      "rpm": {
+        "depends": [
+          "mpv-libs"
+        ]
+      },
+      "appimage": {
+        "files": {
+          "/usr/lib/libmpv-wrapper.so": "lib/libmpv-wrapper.so"
+        }
+      }
     }
   }
 }
