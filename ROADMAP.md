@@ -4,10 +4,11 @@ Leyenda: `[ ]` pendiente · `[~]` en curso · `[x]` hecho · `[-]` descartado
 
 ## Ahora
 
-- En curso: fluidez del visor remoto. Según Fran (15/12), un vídeo de 24 fps se ve a ~12 fps en dnjplayer.casa,
-  con el audio perfecto. Falta saber si se pierden fotogramas en la app (mpv con salida `x11` en CPU) o en el VNC.
+- Hecho (15/12): el visor va a 24 fps. El cuello de botella era x11vnc, no la app: `:99` muestra 24/24 fotogramas,
+  pero noVNC pedía cada actualización tras recibir la anterior y con 40 ms de RTT llegaban 6-10 fps. Ahora sirve
+  TigerVNC `x0vncserver` con ContinuousUpdates (`dnj-vnc`): 23-24 fps en el cliente con 40 ms de RTT.
 - Bloquea la release de Linux: Fran tiene que probarlo y verlo estable.
-- Próximo: medir en `:99` y en el cliente, corregir el cuello de botella y pedir a Fran que lo pruebe otra vez.
+- Próximo: que Fran pruebe dnjplayer.casa otra vez; luego el desgarro en `:99` (≈15 % de capturas con dos fotogramas).
 
 ## Fase L — Versión para Linux (rama `feat/linux`)
 
@@ -15,8 +16,9 @@ Leyenda: `[ ]` pendiente · `[~]` en curso · `[x]` hecho · `[-]` descartado
 - [x] Caída a la salida `x11` de mpv sin OpenGL por hardware
 - [x] Paquetes deb, rpm y AppImage; README de Linux
 - [x] MEGAcmd: ofrecer el paquete oficial de la distribución
-- [x] Visor remoto en casa: Xvfb, x11vnc, noVNC y audio por WebSocket, en dnjplayer.casa
+- [x] Visor remoto en casa: Xvfb, TigerVNC (antes x11vnc), noVNC y audio por WebSocket, en dnjplayer.casa
 - [x] Audio del visor probado por Fran en un navegador real (15/12)
-- [~] Visor a la velocidad real del vídeo (24/30 fps)
+- [x] Visor a la velocidad real del vídeo (24/30 fps): TigerVNC con ContinuousUpdates en lugar de x11vnc
+- [ ] Desgarro en `:99`: ≈15 % de las capturas mezclan dos fotogramas (pintado de la superficie, `linux_surface.rs`)
 - [ ] Probar pantalla completa, HiDPI y un escritorio Linux con GPU real
 - [ ] Fran da el visto bueno → push de `feat/linux`, PR y release
