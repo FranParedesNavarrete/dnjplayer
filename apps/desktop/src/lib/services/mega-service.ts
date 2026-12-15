@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { MegaEntry, MegaStatus, MegaShare } from '$lib/types/mega';
+import type { MegaEntry, MegaStatus, MegaShare, MegaCmdPackage } from '$lib/types/mega';
 
 export async function megaCheckStatus(): Promise<MegaStatus> {
 	return invoke('mega_check_status');
@@ -67,7 +67,16 @@ export async function megaSearch(query: string, roots: string[]): Promise<MegaEn
 }
 
 /** Open the official MEGAcmd download page (auto-detects OS) in the browser. */
-export async function megaOpenInstallPage(): Promise<void> {
-	return invoke('mega_open_install_page');
+/**
+ * Abre la página oficial de descarga, o con `package` el paquete de
+ * megaInstallInfo() (solo Linux). Rechaza si no se pudo abrir un navegador.
+ */
+export async function megaOpenInstallPage(pkg = false): Promise<void> {
+	return invoke('mega_open_install_page', { package: pkg });
+}
+
+/** Paquete de MEGAcmd para esta distro Linux; null en macOS, Windows o distros sin paquete. */
+export async function megaInstallInfo(): Promise<MegaCmdPackage | null> {
+	return invoke('mega_install_info');
 }
 

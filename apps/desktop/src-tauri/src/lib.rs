@@ -200,6 +200,7 @@ pub fn run() {
             commands::mega::mega_file_info,
             commands::mega::mega_find_same_file,
             commands::mega::mega_open_install_page,
+            commands::mega::mega_install_info,
             commands::local::local_list_dir,
             commands::local::local_list_roots,
             commands::local::local_scan_folder,

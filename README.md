@@ -51,9 +51,10 @@ That is the whole list:
 
 - **Nothing is needed to play local files** on Windows and macOS. The video engine and the shaders ship inside the app — no mpv, no Homebrew, no codec pack.
 - **On Linux, libmpv comes from the distribution**, like any other system library. The `.deb` and `.rpm` declare it as a dependency, so the package manager installs it; with the AppImage, install it yourself (`sudo apt install libmpv2`, `sudo dnf install mpv-libs`, `sudo pacman -S mpv`). Only the runtime library is needed, not the `-dev` package.
-- **[MEGAcmd](https://mega.io/cmd) is needed only for Mega.io streaming.** It is MEGA's own command-line client and is not bundled; install it with MEGA's installer. dnjplayer finds it, starts it in the background and stops its WebDAV shares on exit. If it is missing, the Browse page says so and links to the download.
+- **[MEGAcmd](https://mega.io/cmd) is needed only for Mega.io streaming.** It is MEGA's own command-line client and is not bundled; install it with MEGA's installer. dnjplayer finds it, starts it in the background and stops its WebDAV shares on exit. If it is missing, the Browse page says so and links to the download; on Linux it names MEGA's official package for your distribution (Ubuntu, Debian, Fedora, openSUSE, Arch and their derivatives) and shows the terminal command that installs it.
 - Windows uses the system **WebView2** runtime, which is part of Windows 11; on Windows 10 the installer fetches it if it is not there.
 - **Linux runs on X11.** On a Wayland session the app goes through XWayland (it sets `GDK_BACKEND=x11` itself unless you set it), because the video surface under the controls is an X11 technique (see [Architecture](#architecture)). With NVIDIA's proprietary driver it also turns off WebKitGTK's DMA-BUF renderer, which otherwise leaves the window blank.
+- **Linux without hardware OpenGL** (virtual machines, remote desktops, no GPU driver): mpv falls back from `gpu-next` to its `x11` output, which scales on the CPU. Video plays in real time, but Anime4K needs the GPU output and is turned off, with a notice.
 - **Linux updates are manual for now**: install the new package over the old one. The in-app updater covers Windows and macOS.
 
 ## Building from source

@@ -22,6 +22,14 @@ export interface MegaStatus {
 	email: string | null;
 }
 
+/** Paquete oficial de MEGAcmd para la distro Linux actual (`mega_install_info`). */
+export interface MegaCmdPackage {
+	distro: string;
+	url: string;
+	file_name: string;
+	install_command: string;
+}
+
 export interface MegaShare {
 	name: string;
 	path: string;
