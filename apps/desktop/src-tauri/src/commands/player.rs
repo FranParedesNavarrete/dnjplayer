@@ -22,7 +22,9 @@ pub fn js_log(level: String, msg: String) {
 //   Everything that touches AppKit is dispatched to the main thread.
 // - Windows: mpv's own window is re-parented as a child of the Tauri window via Win32
 //   (`SetParent`) and sent to `HWND_BOTTOM`, i.e. BELOW the transparent WebView2, like macOS.
-// - Linux: tauri-plugin-libmpv handles embedding via --wid natively.
+// - Linux (X11, o Wayland vía XWayland): mpv recibe como `wid` una ventana X hija
+//   redirigida fuera de pantalla con XComposite, y GTK pinta su contenido DEBAJO del
+//   webview transparente. Ver commands/linux_surface.rs.
 
 /// Debug harness: absolute path of a file the player page should load on mount,
 /// taken from the `DNJ_SMOKE_PLAY` environment variable. Always `None` in release
@@ -170,7 +172,7 @@ pub async fn attach_mpv_to_window(
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (app, mpv_window_ptr);
-        Ok(()) // No-op on Linux (plugin handles --wid)
+        Ok(()) // Linux: mpv ya renderiza en nuestra ventana (create_video_surface)
     }
 }
 
@@ -318,7 +320,14 @@ pub async fn hide_mpv_window(app: tauri::AppHandle) -> Result<(), String> {
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        app.run_on_main_thread(super::linux_surface::hide)
+            .map_err(|e| format!("Failed to dispatch to main thread: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = app;
         Ok(())
@@ -397,10 +406,48 @@ pub async fn resize_mpv_window(
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        // Sin esperar respuesta, como en macOS: los cambios de layout llegan en
+        // ráfagas y el hilo principal los aplica en orden.
+        app.run_on_main_thread(move || {
+            if let Err(e) = super::linux_surface::resize(x, y, width, height) {
+                log::warn!("[player] resize failed: {}", e);
+            }
+        })
+        .map_err(|e| format!("Failed to dispatch to main thread: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (app, x, y, width, height);
         Ok(())
+    }
+}
+
+/// Linux: crea la ventana X donde mpv renderiza (ver `linux_surface`) y devuelve su
+/// XID, que el frontend pasa a mpv como `wid` al inicializarlo. Idempotente.
+///
+/// `async` a propósito: un comando síncrono se ejecuta EN el hilo principal y
+/// esperarlo desde ahí sería un interbloqueo.
+#[tauri::command]
+pub async fn create_video_surface(app: tauri::AppHandle) -> Result<i64, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app_handle = app.clone();
+        app.run_on_main_thread(move || {
+            let _ = tx.send(super::linux_surface::create(&app_handle));
+        })
+        .map_err(|e| format!("Failed to dispatch to main thread: {}", e))?;
+        rx.recv().map_err(|e| format!("Channel receive error: {}", e))?
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        Err("the video surface is created by mpv itself on this platform".into())
     }
 }
 

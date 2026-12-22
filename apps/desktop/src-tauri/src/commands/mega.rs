@@ -681,25 +681,87 @@ pub async fn mega_get_webdav_url(remote_path: String) -> Result<String, String> 
     .await
 }
 
-/// Open the official MEGAcmd download page in the user's browser. The page
-/// auto-detects the OS and serves the correct installer. We intentionally open
-/// the official page rather than hardcoding installer URLs (MEGA does not publish
-/// stable direct-download links — everything is resolved dynamically there).
+/// Paquete oficial de MEGAcmd para esta distro Linux, con su comando de
+/// instalación. `None` en macOS y Windows, o en una distro sin paquete de MEGA.
 #[tauri::command]
-pub fn mega_open_install_page() -> Result<(), String> {
-    use crate::util::command::hidden_command;
+pub fn mega_install_info() -> Option<crate::mega::install::MegaCmdPackage> {
+    crate::mega::install::current_package()
+}
+
+/// Abre en el navegador la página oficial de descarga de MEGAcmd, que detecta el
+/// sistema. En Linux con `package = true` abre en su lugar el paquete de
+/// `mega_install_info` (los alias estables del repo de MEGA, ver mega::install).
+/// La URL nunca llega del webview, así que el comando no abre direcciones
+/// arbitrarias.
+#[tauri::command]
+pub fn mega_open_install_page(package: Option<bool>) -> Result<(), String> {
     const URL: &str = "https://mega.nz/cmd";
+    let url = if package.unwrap_or(false) {
+        crate::mega::install::current_package()
+            .map(|p| p.url)
+            .unwrap_or_else(|| URL.to_string())
+    } else {
+        URL.to_string()
+    };
+    open_in_browser(&url)
+}
 
-    #[cfg(target_os = "macos")]
-    let spawn = hidden_command("open").arg(URL).spawn();
-    #[cfg(target_os = "windows")]
-    let spawn = hidden_command("cmd").args(["/C", "start", "", URL]).spawn();
-    #[cfg(target_os = "linux")]
-    let spawn = hidden_command("xdg-open").arg(URL).spawn();
-
-    spawn
+#[cfg(target_os = "macos")]
+fn open_in_browser(url: &str) -> Result<(), String> {
+    use crate::util::command::hidden_command;
+    hidden_command("open")
+        .arg(url)
+        .spawn()
         .map(|_| ())
         .map_err(|e| format!("Failed to open browser: {}", e))
+}
+
+#[cfg(target_os = "windows")]
+fn open_in_browser(url: &str) -> Result<(), String> {
+    use crate::util::command::hidden_command;
+    hidden_command("cmd")
+        .args(["/C", "start", "", url])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open browser: {}", e))
+}
+
+/// Linux: xdg-open y, si no está, `gio open`. Se espera un momento a que el
+/// lanzador termine: sin navegador configurado ambos salen con error enseguida, y
+/// antes ese error se perdía y el botón parecía no hacer nada.
+#[cfg(target_os = "linux")]
+fn open_in_browser(url: &str) -> Result<(), String> {
+    use crate::util::command::hidden_command;
+    use std::time::{Duration, Instant};
+
+    let mut errors = Vec::new();
+    for (program, args) in [("xdg-open", vec![url]), ("gio", vec!["open", url])] {
+        let mut child = match hidden_command(program).args(&args).spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                errors.push(format!("{program}: {e}"));
+                continue;
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => {
+                    errors.push(format!("{program}: {status}"));
+                    break;
+                }
+                // Sigue vivo pasado el margen: el navegador se está abriendo.
+                Ok(None) if Instant::now() >= deadline => return Ok(()),
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => {
+                    errors.push(format!("{program}: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+    Err(format!("No browser could be opened ({})", errors.join("; ")))
 }
 
 /// Parse email from mega-whoami output.
