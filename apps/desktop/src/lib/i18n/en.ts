@@ -10,12 +10,14 @@ export const en: Record<string, string> = {
 	// Status
 	'status.connected': 'Connected',
 	'status.notConnected': 'Not connected',
+	'status.restoring': 'Restoring session...',
 
 	// Browse page
 	'browse.title': 'Browse Mega',
 	'browse.subtitle': 'Navigate your Mega cloud storage',
 	'browse.signOut': 'Sign Out',
 	'browse.checking': 'Checking connection...',
+	'browse.restoring': 'Restoring your Mega session. This can take a few minutes on a slow connection.',
 
 	// Auth
 	'auth.title': 'Sign in to Mega',
@@ -32,6 +34,7 @@ export const en: Record<string, string> = {
 	'auth.twoFactorVerifying': 'Verifying...',
 	'auth.twoFactorBack': 'Use a different account',
 	'auth.twoFactorIncomplete': 'Enter all 6 digits',
+	'auth.otherAccountActive': 'MEGAcmd was already signed in as {email}. Sign out first to use another account.',
 
 	// File Browser
 	'browser.cloudDrive': 'Cloud Drive',

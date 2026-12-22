@@ -1,36 +1,23 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { megaCheckStatus, megaLogout } from '$lib/services/mega-service';
-	import { isConnected, userEmail, megaError, megaInstalled } from '$lib/stores/mega';
+	import { megaLogout } from '$lib/services/mega-service';
+	import { markMegaSignedOut, refreshMegaSession } from '$lib/services/mega-session';
+	import { isConnected, userEmail, megaError, megaInstalled, megaSession } from '$lib/stores/mega';
 	import AuthForm from '$lib/components/AuthForm.svelte';
 	import MegaCmdMissing from '$lib/components/MegaCmdMissing.svelte';
 	import FileBrowser from '$lib/components/FileBrowser.svelte';
 	import { t } from '$lib/i18n';
 	import { clearPrefetchCache } from '$lib/services/prefetch-service';
 
-	let checkingStatus = $state(true);
-
-	onMount(async () => {
-		try {
-			const status = await megaCheckStatus();
-			megaInstalled.set(status.installed);
-			isConnected.set(status.logged_in);
-			userEmail.set(status.email);
-		} catch {
-			// Status check failed — treat MEGAcmd as unavailable so the install
-			// prompt is shown instead of a dead login form.
-			megaInstalled.set(false);
-		} finally {
-			checkingStatus = false;
-		}
+	onMount(() => {
+		void refreshMegaSession();
 	});
 
 	async function handleLogout() {
 		try {
 			await megaLogout();
 			clearPrefetchCache();
-			isConnected.set(false);
-			userEmail.set(null);
+			markMegaSignedOut();
 		} catch (e) {
 			megaError.set(e instanceof Error ? e.message : String(e));
 		}
@@ -51,15 +38,20 @@
 		{/if}
 	</div>
 
-	{#if checkingStatus}
+	{#if $megaInstalled === false}
+		<MegaCmdMissing />
+	{:else if $isConnected}
+		<FileBrowser />
+	{:else if $megaSession === 'resuming'}
+		<div class="loading-state">
+			<span class="spinner"></span>
+			<span>{$t['browse.restoring']}</span>
+		</div>
+	{:else if $megaSession !== 'none'}
 		<div class="loading-state">
 			<span class="spinner"></span>
 			<span>{$t['browse.checking']}</span>
 		</div>
-	{:else if $megaInstalled === false}
-		<MegaCmdMissing />
-	{:else if $isConnected}
-		<FileBrowser />
 	{:else}
 		<AuthForm />
 	{/if}

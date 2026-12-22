@@ -1,11 +1,11 @@
 <script lang="ts">
 	import '../app.css';
 	import { onMount } from 'svelte';
-	import { isConnected, userEmail } from '$lib/stores/mega';
+	import { isConnected, megaSession, userEmail } from '$lib/stores/mega';
 	import { playerActive, playerFullscreen } from '$lib/stores/player-ui';
 	import { roomRole, pendingJoins } from '$lib/stores/room';
 	import { theme } from '$lib/stores/theme';
-	import { megaCheckStatus } from '$lib/services/mega-service';
+	import { refreshMegaSession } from '$lib/services/mega-session';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
 	import { invoke } from '@tauri-apps/api/core';
@@ -29,12 +29,7 @@
 		const saved = localStorage.getItem('dnjplayer-sidebar-collapsed');
 		if (saved === 'true') collapsed = true;
 		// Check Mega connection status on app startup
-		megaCheckStatus().then((status) => {
-			isConnected.set(status.logged_in);
-			if (status.email) userEmail.set(status.email);
-		}).catch(() => {
-			// MEGAcmd not running or not installed — stay disconnected
-		});
+		void refreshMegaSession();
 
 		// Silently check for app updates a few seconds after launch.
 		setTimeout(() => {
@@ -137,6 +132,8 @@
 				{#if !collapsed}
 					{#if $isConnected}
 						<span class="status-text">{$userEmail ?? $t['status.connected']}</span>
+					{:else if $megaSession === 'resuming'}
+						<span class="status-text">{$t['status.restoring']}</span>
 					{:else}
 						<span class="status-text">{$t['status.notConnected']}</span>
 					{/if}

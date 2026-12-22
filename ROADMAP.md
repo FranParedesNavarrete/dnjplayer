@@ -19,6 +19,8 @@ Leyenda: `[ ]` pendiente · `[~]` en curso · `[x]` hecho · `[-]` descartado
 - [x] Visor remoto en casa: Xvfb, TigerVNC (antes x11vnc), noVNC y audio por WebSocket, en dnjplayer.casa
 - [x] Audio del visor probado por Fran en un navegador real (15/12)
 - [x] Visor a la velocidad real del vídeo (24/30 fps): TigerVNC con ContinuousUpdates en lugar de x11vnc
+- [x] Sesión de Mega dada por cerrada mientras MEGAcmd la restaura (rama `fix/linux-mega-session`, 22/12)
+- [ ] Publicar ese arreglo: merge a `main`, release y actualizar la app de casa
 - [ ] Desgarro en `:99`: ≈15 % de las capturas mezclan dos fotogramas (pintado de la superficie, `linux_surface.rs`)
 - [ ] Probar pantalla completa, HiDPI y un escritorio Linux con GPU real
 - [x] Fran da el visto bueno → push de `feat/linux`, PR y paquetes en la release v1.6.1 (15/12)

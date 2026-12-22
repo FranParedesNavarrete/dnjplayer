@@ -1,6 +1,7 @@
 use super::client;
 use crate::util::command::hidden_command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// Monotonic "which mega-cmd-server instance are we talking to" counter.
 ///
@@ -122,6 +123,11 @@ fn install_hint() -> &'static str {
 /// If already running, returns Ok immediately.
 /// Tries platform-specific paths: macOS app bundle, Windows %LOCALAPPDATA%, Linux /usr/bin.
 pub fn ensure_server() -> Result<(), String> {
+    // El arranque de la app y la primera comprobación de estado coinciden en el
+    // tiempo: sin este cerrojo lanzarían dos servidores a la vez.
+    static STARTING: Mutex<()> = Mutex::new(());
+    let _guard = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+
     if is_server_running() {
         return Ok(());
     }
@@ -151,9 +157,108 @@ pub fn ensure_server() -> Result<(), String> {
     Err(format!("{}. {}", last_err, install_hint()))
 }
 
-/// Check if user is logged in
-pub fn is_logged_in() -> bool {
-    client::exec(&["whoami"]).is_ok()
+/// Lo que MEGAcmd sabe de la sesión en este momento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionState {
+    Active,
+    /// MEGAcmd ha respondido expresamente que no hay sesión.
+    None,
+    /// El servidor está restaurando la sesión guardada. Con mala red dura
+    /// minutos, y mientras tanto rechaza casi todo, incluido `login`.
+    Resuming,
+    /// Sin respuesta fiable (timeout, servidor caído, error inesperado). NO
+    /// equivale a sesión cerrada.
+    Unknown,
+}
+
+/// `login in` es literal: así lo escribe MEGAcmd («Command not valid while login in: whoami»).
+const RESUMING_MARKER: &str = "not valid while login in";
+const LOGGED_OUT_MARKER: &str = "not logged in";
+const ALREADY_LOGGED_IN_MARKER: &str = "already logged in";
+
+pub fn is_already_logged_in_error(msg: &str) -> bool {
+    msg.to_lowercase().contains(ALREADY_LOGGED_IN_MARKER)
+}
+
+pub fn is_resuming_error(msg: &str) -> bool {
+    msg.to_lowercase().contains(RESUMING_MARKER)
+}
+
+fn classify_whoami(result: &Result<String, client::ExecError>) -> SessionState {
+    match result {
+        Ok(_) => SessionState::Active,
+        Err(client::ExecError::Failed(msg)) if is_resuming_error(msg) => SessionState::Resuming,
+        Err(client::ExecError::Failed(msg)) if msg.to_lowercase().contains(LOGGED_OUT_MARKER) => {
+            SessionState::None
+        }
+        Err(_) => SessionState::Unknown,
+    }
+}
+
+/// Estado de la sesión y, si está activa, la salida de `whoami`.
+pub fn session() -> (SessionState, Option<String>) {
+    let result = client::exec_detailed(&["whoami"]);
+    let state = classify_whoami(&result);
+    if state == SessionState::Unknown {
+        if let Err(client::ExecError::Failed(msg) | client::ExecError::TimedOut(msg)) = &result {
+            log::warn!("[mega] whoami gave no usable answer: {}", msg);
+        }
+    }
+    (state, result.ok())
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::mega::client::ExecError;
+
+    // Salidas reales de MEGAcmd 2.8.1 en Linux.
+    const RESUMING: &str = "MEGAcmd error: Resuming session ...\n\
+        [2026-12-22_17-40-03.155903 cmd ERR  Command not valid while login in: whoami]";
+    const LOGGED_OUT: &str = "MEGAcmd error: [2026-12-22_17-39-35.825785 cmd ERR  Not logged in.]";
+    const ALREADY: &str = "MEGAcmd error: [2026-12-22_10-45-56.786534 cmd ERR  \
+        Already logged in. Please log out first.]";
+
+    fn failed(msg: &str) -> Result<String, ExecError> {
+        Err(ExecError::Failed(msg.to_string()))
+    }
+
+    #[test]
+    fn a_session_being_restored_is_not_a_logout() {
+        assert_eq!(classify_whoami(&failed(RESUMING)), SessionState::Resuming);
+    }
+
+    #[test]
+    fn only_an_explicit_answer_means_logged_out() {
+        assert_eq!(classify_whoami(&failed(LOGGED_OUT)), SessionState::None);
+    }
+
+    #[test]
+    fn transient_failures_are_unknown() {
+        for result in [
+            Err(ExecError::TimedOut("timed out".into())),
+            Err(ExecError::Unavailable("not found".into())),
+            failed("MEGAcmd error: "),
+            failed("MEGAcmd error: Failed to access server"),
+        ] {
+            assert_eq!(classify_whoami(&result), SessionState::Unknown);
+        }
+    }
+
+    #[test]
+    fn success_is_an_active_session() {
+        let ok = Ok("Account e-mail: user@example.com".to_string());
+        assert_eq!(classify_whoami(&ok), SessionState::Active);
+    }
+
+    #[test]
+    fn login_rejections_are_told_apart() {
+        assert!(is_already_logged_in_error(ALREADY));
+        assert!(!is_already_logged_in_error(LOGGED_OUT));
+        assert!(is_resuming_error(RESUMING));
+        assert!(!is_resuming_error(ALREADY));
+    }
 }
 
 #[cfg(test)]

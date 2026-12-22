@@ -1,6 +1,9 @@
 <script lang="ts">
-	import { megaLogin, megaCheckStatus } from '$lib/services/mega-service';
-	import { isConnected, userEmail, megaError } from '$lib/stores/mega';
+	import { megaLogin } from '$lib/services/mega-service';
+	import { refreshMegaSession } from '$lib/services/mega-session';
+	import { get } from 'svelte/store';
+	import { notify } from '$lib/stores/notifications';
+	import { userEmail, megaError } from '$lib/stores/mega';
 	import { Lock, ShieldCheck } from 'lucide-svelte';
 	import { t } from '$lib/i18n';
 
@@ -22,9 +25,15 @@
 	let code = $derived(digits.join(''));
 
 	async function finishLogin() {
-		const status = await megaCheckStatus();
-		isConnected.set(status.logged_in);
-		userEmail.set(status.email);
+		const requested = email.trim().toLowerCase();
+		await refreshMegaSession();
+		// Si MEGAcmd ya tenía otra cuenta abierta se adopta esa sesión, y hay que decirlo.
+		const active = get(userEmail);
+		if (active && active.toLowerCase() !== requested) {
+			notify('info', $t['auth.otherAccountActive'].replace('{email}', active), {
+				persistent: true,
+			});
+		}
 		megaError.set(null);
 		// The password is only held for as long as the two-step flow needs it.
 		password = '';

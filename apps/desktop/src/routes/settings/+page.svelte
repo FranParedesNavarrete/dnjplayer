@@ -16,8 +16,8 @@
 		type ControlsHideDelay,
 		type TrackLang,
 	} from '$lib/stores/settings';
-	import { isConnected, userEmail } from '$lib/stores/mega';
-	import { megaCheckStatus } from '$lib/services/mega-service';
+	import { isConnected, megaSession, userEmail } from '$lib/stores/mega';
+	import { refreshMegaSession } from '$lib/services/mega-session';
 	import { t } from '$lib/i18n';
 	import { languageName } from '$lib/utils/track-labels';
 	import type { ShaderMode, ShaderVariant } from '$lib/types/player';
@@ -25,10 +25,7 @@
 	let appVersion = $state('');
 
 	onMount(() => {
-		megaCheckStatus().then((status) => {
-			isConnected.set(status.logged_in);
-			if (status.email) userEmail.set(status.email);
-		}).catch(() => {});
+		void refreshMegaSession();
 		getVersion().then((v) => (appVersion = v)).catch(() => {});
 	});
 
@@ -116,7 +113,7 @@
 				{#if $isConnected}
 					<span class="setting-value connected">{$userEmail ?? $t['settings.connected']}</span>
 				{:else}
-					<span class="setting-value disconnected">{$t['settings.notConnected']}</span>
+					<span class="setting-value disconnected">{$megaSession === 'resuming' ? $t['status.restoring'] : $t['settings.notConnected']}</span>
 				{/if}
 			</div>
 			<div class="setting-row">
@@ -143,7 +140,7 @@
 				{#if $isConnected}
 					<span class="setting-value connected">{$userEmail ?? $t['settings.connected']}</span>
 				{:else}
-					<span class="setting-value disconnected">{$t['settings.notConnected']}</span>
+					<span class="setting-value disconnected">{$megaSession === 'resuming' ? $t['status.restoring'] : $t['settings.notConnected']}</span>
 				{/if}
 			</div>
 		</section>

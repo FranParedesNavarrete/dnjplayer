@@ -14,7 +14,7 @@ pub struct MegaEntry {
 pub struct MegaStatus {
     pub installed: bool,
     pub server_running: bool,
-    pub logged_in: bool,
+    pub session: process::SessionState,
     pub email: Option<String>,
 }
 
@@ -44,34 +44,28 @@ fn check_status_blocking() -> Result<MegaStatus, String> {
         return Ok(MegaStatus {
             installed: false,
             server_running: false,
-            logged_in: false,
+            session: process::SessionState::None,
             email: None,
         });
     }
 
-    let server_running = process::is_server_running();
-    if !server_running {
+    if let Err(e) = process::ensure_server() {
+        log::warn!("[mega] server not available for the status check: {}", e);
         return Ok(MegaStatus {
             installed: true,
             server_running: false,
-            logged_in: false,
+            session: process::SessionState::Unknown,
             email: None,
         });
     }
 
-    let logged_in = process::is_logged_in();
-    let email = if logged_in {
-        client::exec(&["whoami"])
-            .ok()
-            .and_then(|output| parse_whoami_email(&output))
-    } else {
-        None
-    };
+    let (session, whoami) = process::session();
+    let email = whoami.and_then(|output| parse_whoami_email(&output));
 
     Ok(MegaStatus {
         installed: true,
         server_running: true,
-        logged_in,
+        session,
         email,
     })
 }
@@ -181,11 +175,72 @@ fn login_blocking(
                 })
             }
         }
+        Err(e) if login_left_a_session(&e, || process::session().0) => Ok(LoginOutcome {
+            two_factor_required: false,
+        }),
         Err(
             client::ExecError::Failed(msg)
             | client::ExecError::TimedOut(msg)
             | client::ExecError::Unavailable(msg),
         ) => Err(msg),
+    }
+}
+
+/// Si un `login` fallido deja de todos modos una sesión que la UI debe adoptar.
+///
+/// - «Already logged in»: ya había sesión abierta.
+/// - «not valid while login in»: el servidor está restaurando la guardada.
+/// - Timeout: matamos el cliente, pero el servidor sigue con el login.
+///
+/// La UI vuelve a consultar el estado tras el login, así que aquí basta con no
+/// devolver un error.
+fn login_left_a_session(
+    error: &client::ExecError,
+    session: impl FnOnce() -> process::SessionState,
+) -> bool {
+    use process::SessionState::{Active, Resuming};
+    match error {
+        client::ExecError::Failed(msg) => {
+            process::is_already_logged_in_error(msg) || process::is_resuming_error(msg)
+        }
+        client::ExecError::TimedOut(_) => matches!(session(), Active | Resuming),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod login_session_tests {
+    use super::*;
+    use crate::mega::client::ExecError;
+    use process::SessionState;
+
+    fn failed(msg: &str) -> ExecError {
+        ExecError::Failed(format!("MEGAcmd error: {}", msg))
+    }
+
+    #[test]
+    fn an_existing_or_resuming_session_is_adopted() {
+        for msg in [
+            "Already logged in. Please log out first.",
+            "Command not valid while login in: login",
+        ] {
+            assert!(login_left_a_session(&failed(msg), || unreachable!()));
+        }
+    }
+
+    #[test]
+    fn wrong_credentials_are_still_an_error() {
+        let e = failed("Login failed: invalid email or password");
+        assert!(!login_left_a_session(&e, || unreachable!()));
+    }
+
+    #[test]
+    fn a_timed_out_login_depends_on_what_the_server_did() {
+        let e = ExecError::TimedOut("timed out".into());
+        assert!(login_left_a_session(&e, || SessionState::Active));
+        assert!(login_left_a_session(&e, || SessionState::Resuming));
+        assert!(!login_left_a_session(&e, || SessionState::None));
+        assert!(!login_left_a_session(&e, || SessionState::Unknown));
     }
 }
 

@@ -1,8 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { Download, RefreshCw, PackageOpen, Copy, Check, ExternalLink } from 'lucide-svelte';
-	import { megaCheckStatus, megaOpenInstallPage, megaInstallInfo } from '$lib/services/mega-service';
-	import { isConnected, userEmail, megaInstalled } from '$lib/stores/mega';
+	import { megaOpenInstallPage, megaInstallInfo } from '$lib/services/mega-service';
+	import { refreshMegaSession } from '$lib/services/mega-session';
 	import type { MegaCmdPackage } from '$lib/types/mega';
 	import { t } from '$lib/i18n';
 	import { log } from '$lib/log';
@@ -50,16 +50,8 @@
 
 	async function recheck() {
 		rechecking = true;
-		try {
-			const status = await megaCheckStatus();
-			megaInstalled.set(status.installed);
-			isConnected.set(status.logged_in);
-			if (status.email) userEmail.set(status.email);
-		} catch {
-			megaInstalled.set(false);
-		} finally {
-			rechecking = false;
-		}
+		await refreshMegaSession();
+		rechecking = false;
 	}
 </script>
 
